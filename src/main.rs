@@ -124,6 +124,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("update") => {
+            if let Err(e) = cli_update(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("--help") | Some("-h") | Some("help") => print_help(),
         Some(file) if !file.starts_with('-') => {
             run_gui(Some(PathBuf::from(file)));
@@ -210,6 +216,7 @@ USAGE:
     luxnotes <file.md>                        open a file in the GUI
     luxnotes render <file.md>                 print plain text to stdout
     luxnotes export <file.md> [OPTIONS]       convert to other formats
+    luxnotes update [--install]               check for / install a new version
 
 EXPORT OPTIONS:
     --pdf                 write a PDF
@@ -236,6 +243,46 @@ fn cli_render(args: &[String]) -> Result<(), String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let doc = markdown::parse(&src);
     print!("{}", export::to_text(&doc));
+    Ok(())
+}
+
+/// Checks GitHub releases for a newer version, optionally installing it.
+fn cli_update(args: &[String]) -> Result<(), String> {
+    let install = args.iter().any(|a| a == "--install");
+
+    println!("LuxNotes {}", env!("CARGO_PKG_VERSION"));
+    println!("Looking at https://github.com/{} ...", update::REPO);
+
+    match update::check(env!("CARGO_PKG_VERSION"))? {
+        None => {
+            println!("You are already on the latest version.");
+        }
+        Some(release) => {
+            println!("New version available: {}", release.version);
+            if !release.title.is_empty() {
+                println!("  {}", release.title);
+            }
+            if !release.notes.is_empty() {
+                println!("\n{}\n", release.notes);
+            }
+            println!("Release page: {}", release.url);
+
+            match &release.asset_url {
+                None => println!(
+                    "This release does not contain an executable, install it manually."
+                ),
+                Some(url) if install => {
+                    println!("Downloading {} ...", release.asset_name);
+                    update::install(&release)?;
+                    println!("Done. The application restarts and replaces itself now.");
+                }
+                Some(_) => {
+                    println!("Asset: {}", release.asset_name);
+                    println!("Run `luxnotes update --install` to install it.");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
