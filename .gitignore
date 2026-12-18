@@ -1,0 +1,5 @@
+# Build output
+/target/
+
+# Generated export samples (recreate with `luxnotes export samples/demo.md --all`)
+/samples/out/

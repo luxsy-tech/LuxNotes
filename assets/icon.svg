@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- LuxNotes-Icon: Luxbox-Theme (Lila-Verlauf, Low-Poly-Facetten,
+       Navy-Konturen, Orange-Akzent), eigenes Motiv: Notizseite mit Eselsohr. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#722EC5"/>
+      <stop offset="0.55" stop-color="#461983"/>
+      <stop offset="1" stop-color="#260E52"/>
+    </linearGradient>
+    <radialGradient id="shine" cx="512" cy="300" r="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9A63E8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#9A63E8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F3EFE8"/>
+      <stop offset="1" stop-color="#C9C1B4"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFC46B"/>
+      <stop offset="1" stop-color="#F2A541"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Hintergrund: Rundquadrat, exakt die Luxbox-Verlaufsfarben -->
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+  <rect width="1024" height="1024" rx="228" fill="url(#shine)"/>
+
+  <!-- Blatt: Low-Poly-Grundform mit angeschnittenen Ecken -->
+  <polygon points="292,168 676,168 792,284 792,812 732,872 292,872 232,812 232,228"
+           fill="url(#paper)"/>
+
+  <!-- Facetten: Licht oben, Schatten unten -->
+  <polygon points="292,168 676,168 484,344" fill="#FFFFFF" fill-opacity="0.16"/>
+  <polygon points="232,228 292,168 292,424" fill="#FFFFFF" fill-opacity="0.22"/>
+  <polygon points="792,812 732,872 732,548" fill="#241A38" fill-opacity="0.12"/>
+  <polygon points="292,872 232,812 232,548" fill="#241A38" fill-opacity="0.18"/>
+
+  <!-- Eselsohr: orange Akzentfacette -->
+  <polygon points="676,168 792,284 676,284"
+           fill="url(#fold)" stroke="#241A38" stroke-width="18" stroke-linejoin="miter"/>
+
+  <!-- Textzeilen -->
+  <g fill="#241A38">
+    <rect x="328" y="398" width="368" height="46" rx="23"/>
+    <rect x="328" y="498" width="292" height="46" rx="23"/>
+    <rect x="328" y="698" width="212" height="46" rx="23"/>
+  </g>
+  <!-- hervorgehobene Zeile im Luxbox-Orange -->
+  <rect x="328" y="598" width="336" height="46" rx="23" fill="#F2A541"/>
+
+  <!-- Blatt-Kontur ueber den Facetten -->
+  <polygon points="292,168 676,168 792,284 792,812 732,872 292,872 232,812 232,228"
+           fill="none" stroke="#241A38" stroke-width="18" stroke-linejoin="miter"/>
+</svg>

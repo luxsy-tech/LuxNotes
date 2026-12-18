@@ -1,0 +1,37 @@
+[package]
+name = "luxnotes"
+version = "1.0.0"
+edition = "2021"
+description = "Markdown reader with clean rendered + plain text view, image support, dark mode and PDF/HTML/TXT export"
+authors = ["LuxNotes"]
+
+[dependencies]
+eframe = { version = "0.31", features = ["wgpu"] }
+egui-wgpu = "0.31"
+# egui-wgpu builds wgpu with `default-features = false`, which leaves out the
+# Direct3D 12 backend on Windows. Re-enable it so the GUI works there too.
+wgpu = { version = "24", features = ["dx12"] }
+egui = "0.31"
+rfd = "0.15"
+pulldown-cmark = "0.13"
+image = "0.25"
+printpdf = { version = "0.7", features = ["font_subsetting"] }
+ttf-parser = "0.25"
+ureq = "2"
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[dev-dependencies]
+resvg = "0.51.0"
+tiny-skia = "0.12.0"
+usvg = "0.51.0"
+
+[build-dependencies]
+winresource = "0.1.34"
