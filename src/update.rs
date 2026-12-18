@@ -145,6 +145,12 @@ pub fn install(release: &Release) -> Result<(), String> {
 
     std::process::Command::new("cmd")
         .args(["/C", "start", "", "/MIN", script.to_string_lossy().as_ref()])
+        // Detach completely: otherwise the updater script (and the restarted
+        // app) inherit our handles and a caller that redirects stdout, e.g.
+        // `luxnotes update --install > log.txt`, would block until they exit.
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start the updater: {e}"))?;
 
