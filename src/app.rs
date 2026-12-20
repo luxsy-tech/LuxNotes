@@ -38,7 +38,10 @@ enum UpdateState {
 
 struct Toast {
     msg: String,
-    ttl: f32,
+    /// Wall-clock deadline. Deliberately not frame-delta based: a toast that
+    /// never expires would keep `request_repaint_after` alive and spin the
+    /// whole render loop forever.
+    until: std::time::Instant,
 }
 
 pub struct LuxNotesApp {
@@ -48,6 +51,11 @@ pub struct LuxNotesApp {
     source: String,
     plain: String,
     doc: Document,
+    /// Derived once when a file is opened — recomputing these over the whole
+    /// document on every frame is what made scrolling sluggish.
+    words: usize,
+    chars: usize,
+    headings: Vec<(u8, String, String)>,
     view: View,
     images: ImageCache,
     open_url: Option<String>,
@@ -72,6 +80,9 @@ impl LuxNotesApp {
             source: String::new(),
             plain: String::new(),
             doc: Document::default(),
+            words: 0,
+            chars: 0,
+            headings: Vec::new(),
             view: View::Rendered,
             images: ImageCache::new(),
             open_url: None,
@@ -110,6 +121,9 @@ impl LuxNotesApp {
             Ok(src) => {
                 self.doc = markdown::parse(&src);
                 self.plain = export::to_text(&self.doc);
+                self.words = self.doc.word_count();
+                self.chars = self.doc.char_count();
+                self.headings = self.doc.headings();
                 self.source = src;
                 self.path = Some(p.to_path_buf());
                 self.images = ImageCache::new();
@@ -118,7 +132,7 @@ impl LuxNotesApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let n = self.doc.word_count().to_string();
+                let n = self.words.to_string();
                 self.notify(i18n::tf(K::MsgOpened, &[("file", &name), ("n", &n)]));
             }
             Err(e) => self.notify(i18n::tf(K::MsgOpenFailed, &[("err", &e.to_string())])),
@@ -126,7 +140,10 @@ impl LuxNotesApp {
     }
 
     fn notify(&mut self, msg: String) {
-        self.toast = Some(Toast { msg, ttl: 5.0 });
+        self.toast = Some(Toast {
+            msg,
+            until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        });
     }
 
     fn persist(&mut self) {
@@ -404,17 +421,11 @@ impl LuxNotesApp {
         }
     }
 
-    fn tick(&mut self, ctx: &egui::Context) {
-        let dt = ctx.input(|i| i.stable_dt);
-        let mut expired = false;
-        if let Some(t) = &mut self.toast {
-            t.ttl -= dt;
-            if t.ttl <= 0.0 {
-                expired = true;
+    fn tick(&mut self) {
+        if let Some(t) = &self.toast {
+            if std::time::Instant::now() >= t.until {
+                self.toast = None;
             }
-        }
-        if expired {
-            self.toast = None;
         }
         self.poll_update();
     }
@@ -639,11 +650,11 @@ impl LuxNotesApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let headings = self.doc.headings();
-                        if headings.is_empty() {
+                        if self.headings.is_empty() {
                             ui.weak(i18n::t(K::TocEmpty));
                         }
-                        for (level, text, slug) in headings {
+                        for (level, text, slug) in &self.headings {
+                            let level = *level;
                             let size = match level {
                                 1 => 13.5,
                                 2 => 13.0,
@@ -658,9 +669,9 @@ impl LuxNotesApp {
                                 egui::RichText::new(text.as_str()).size(size).color(color),
                             )
                             .truncate();
-                            let clicked = ui.add(label).on_hover_text(&text);
+                            let clicked = ui.add(label).on_hover_text(text);
                             if clicked.clicked() {
-                                self.scroll_to = Some(slug);
+                                self.scroll_to = Some(slug.clone());
                                 self.view = View::Rendered;
                             }
                             ui.add_space(if level <= 2 { 4.0 } else { 2.0 });
@@ -674,31 +685,77 @@ impl LuxNotesApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let full = ui.max_rect();
-                ui.painter()
-                    .rect_filled(full, egui::CornerRadius::same(0), theme.canvas);
-                paint_dot_grid(ui.painter(), full, theme);
+
+                // Page geometry, needed before painting so the dot grid can
+                // skip the area the card covers.
+                let page_w = self.settings.page_width.min(full.width() - 56.0);
+                let card_left = full.left() + ((full.width() - page_w) * 0.5).max(0.0);
+
+                // Paint the canvas only where the page card is not: the card is
+                // drawn opaquely on top anyway, so filling underneath it would
+                // blend the same pixels twice on every frame. On machines
+                // without a GPU that is the single most expensive part.
+                let card_top = full.top() + 26.0;
+                let card_bottom = full.bottom();
+                let card_right = card_left + page_w;
+                let bands = [
+                    // above the card
+                    egui::Rect::from_min_max(full.min, egui::pos2(full.right(), card_top)),
+                    // left of the card
+                    egui::Rect::from_min_max(
+                        egui::pos2(full.left(), card_top),
+                        egui::pos2(card_left, card_bottom),
+                    ),
+                    // right of the card
+                    egui::Rect::from_min_max(
+                        egui::pos2(card_right, card_top),
+                        egui::pos2(full.right(), card_bottom),
+                    ),
+                ];
+                for band in bands {
+                    ui.painter().rect_filled(band, egui::CornerRadius::same(0), theme.canvas);
+                }
+                paint_dot_grid(
+                    ui.painter(),
+                    full,
+                    theme,
+                    Some((card_left, card_left + page_w)),
+                );
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    // A scrollbar that appears and disappears requests a
+                    // repaint on every toggle; keep it steady.
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         ui.add_space(26.0);
-                        let avail = ui.available_width();
-                        let page_w = self.settings.page_width.min(avail - 32.0);
 
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            // A blurred drop shadow would alpha-fill the whole
+                            // card area a second time every frame, which is
+                            // expensive without a GPU. A short strip below the
+                            // card gives the same depth for almost no cost.
+                            let top = ui.cursor().top();
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(card_left + 6.0, top + 3.0),
+                                    egui::vec2(page_w - 12.0, 5.0),
+                                ),
+                                egui::CornerRadius::same(3),
+                                egui::Color32::from_black_alpha(60),
+                            );
+
                             egui::Frame::NONE
                                 .fill(theme.page)
                                 .corner_radius(12)
                                 .stroke(egui::Stroke::new(1.0f32, theme.border))
                                 .inner_margin(egui::Margin::symmetric(56, 46))
-                                .shadow(egui::Shadow {
-                                    offset: [0, 14],
-                                    blur: 40,
-                                    spread: 0,
-                                    color: egui::Color32::from_black_alpha(140),
-                                })
                                 .show(ui, |ui| {
-                                    ui.set_min_width(page_w);
+                                    // `page_w` is the *outer* width of the card:
+                                    // fix the inner column to the remaining
+                                    // width so the text neither overflows the
+                                    // page nor stretches past it.
+                                    ui.set_width((page_w - 112.0).max(120.0));
                                     // Force vertical flow: the frame otherwise
                                     // inherits a horizontal layout when the
                                     // surrounding widget is horizontal.
@@ -824,8 +881,8 @@ impl LuxNotesApp {
                         let count = i18n::tf(
                             K::Count,
                             &[
-                                ("w", &self.doc.word_count().to_string()),
-                                ("c", &self.doc.char_count().to_string()),
+                                ("w", &self.words.to_string()),
+                                ("c", &self.chars.to_string()),
                             ],
                         );
                         ui.label(egui::RichText::new(count).size(12.0).color(theme.muted));
@@ -908,8 +965,8 @@ impl LuxNotesApp {
                     .stroke(egui::Stroke::new(1.0f32, theme.border))
                     .inner_margin(egui::Margin::symmetric(54, 40))
                     .shadow(egui::Shadow {
-                        offset: [0, 20],
-                        blur: 60,
+                        offset: [0, 12],
+                        blur: 22,
                         spread: 0,
                         color: egui::Color32::from_black_alpha(115),
                     })
@@ -992,8 +1049,8 @@ impl LuxNotesApp {
                     .stroke(egui::Stroke::new(1.0f32, theme.border))
                     .inner_margin(egui::Margin::symmetric(40, 30))
                     .shadow(egui::Shadow {
-                        offset: [0, 20],
-                        blur: 60,
+                        offset: [0, 12],
+                        blur: 22,
                         spread: 0,
                         color: egui::Color32::from_black_alpha(115),
                     })
@@ -1401,7 +1458,7 @@ impl eframe::App for LuxNotesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
-        self.tick(ctx);
+        self.tick();
 
         // ThemeMode::System follows the OS preference.
         if self.settings.theme == ThemeMode::System {
@@ -1668,13 +1725,29 @@ fn kbd(ui: &mut egui::Ui, theme: &Theme, text: &str) {
         .galley(rect.center() - galley.size() / 2.0, galley, theme.text);
 }
 
-fn paint_dot_grid(painter: &egui::Painter, rect: egui::Rect, theme: &Theme) {
+/// The dotted grid of the canvas (`.content` background in LuxPic).
+///
+/// Drawn as small squares rather than circles: at this size they are
+/// indistinguishable, but a square is two triangles where a circle is a dozen,
+/// and this is painted over the whole window every frame.
+fn paint_dot_grid(painter: &egui::Painter, rect: egui::Rect, theme: &Theme, skip_x: Option<(f32, f32)>) {
     const STEP: f32 = 22.0;
+    const DOT: f32 = 2.0;
     let mut y = rect.top() + STEP * 0.5;
     while y < rect.bottom() {
         let mut x = rect.left() + STEP * 0.5;
         while x < rect.right() {
-            painter.circle_filled(egui::pos2(x, y), 1.0, theme.dot);
+            let behind_page = skip_x.map(|(a, b)| x >= a && x <= b).unwrap_or(false);
+            if !behind_page {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(x - DOT * 0.5, y - DOT * 0.5),
+                        egui::vec2(DOT, DOT),
+                    ),
+                    egui::CornerRadius::same(0),
+                    theme.dot,
+                );
+            }
             x += STEP;
         }
         y += STEP;

@@ -178,6 +178,10 @@ fn wgpu_config() -> egui_wgpu::WgpuConfiguration {
     use egui_wgpu::wgpu;
 
     let mut cfg = egui_wgpu::WgpuConfiguration::default();
+    // Without a GPU the swapchain may fall back to an uncapped presentation
+    // mode and render far more frames than the screen can show. Force vsync so
+    // we never do more work than the display can use.
+    cfg.present_mode = egui_wgpu::wgpu::PresentMode::Fifo;
     if let egui_wgpu::WgpuSetup::CreateNew(create) = &mut cfg.wgpu_setup {
         create.instance_descriptor.backends = wgpu::Backends::all();
         create.native_adapter_selector = Some(std::sync::Arc::new(

@@ -143,6 +143,10 @@ impl Theme {
         v.extreme_bg_color = self.code_bg;
         v.code_bg_color = self.code_bg;
         v.window_stroke = egui::Stroke::new(1.0f32, self.border);
+        // Blurred shadows are a full-area alpha fill per frame — keep them off
+        // for the always-drawn chrome and use them only for modal dialogs.
+        v.window_shadow = egui::Shadow::NONE;
+        v.popup_shadow = egui::Shadow::NONE;
         v.hyperlink_color = self.link;
         v.error_fg_color = Color32::from_rgb(255, 82, 82); // #ff5252
         v.warn_fg_color = self.accent_warm;
@@ -974,6 +978,17 @@ fn load_texture(
         std::fs::read(key).ok()?
     };
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+
+    // Never keep the original resolution: a photo of 3840x2160 would occupy
+    // ~33 MB of texture memory and cost a lot of sampling time when it is
+    // drawn scaled down. 1400 px is still beyond what the page can show.
+    const MAX_PX: u32 = 1400;
+    let img = if img.width() > MAX_PX || img.height() > MAX_PX {
+        image::imageops::resize(&img, MAX_PX, MAX_PX, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return None;
