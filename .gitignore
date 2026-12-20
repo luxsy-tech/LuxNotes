@@ -3,3 +3,6 @@
 
 # Generated export samples (recreate with `luxnotes export samples/demo.md --all`)
 /samples/out/
+
+# Local performance test fixture
+/samples/big.md
