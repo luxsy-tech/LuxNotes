@@ -1,4 +1,4 @@
-; ---------------------------------------------------------------------------
+﻿; ---------------------------------------------------------------------------
 ; LuxNotes installer
 ;
 ; Build (needs Inno Setup 6, https://jrsoftware.org/isinfo.php):
@@ -9,7 +9,7 @@
 ; ---------------------------------------------------------------------------
 
 #define AppName     "LuxNotes"
-#define AppVersion  "1.3.0"
+#define AppVersion  "1.3.1"
 #define AppPublisher "LuxNotes"
 #define AppExe      "luxnotes.exe"
 #define AppId       "A6FB7BB9-8FA2-4EB8-8654-A39350653D3A"
@@ -48,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [CustomMessages]
-german.TaskDesktop=Desktop-Verknüpfung erstellen
+german.TaskDesktop=Desktop-VerknÃ¼pfung erstellen
 german.GroupAssociate=Dateizuordnung
 german.GroupDocs=Dokumentation
 german.Launch=LuxNotes starten
@@ -58,7 +58,7 @@ english.GroupDocs=Documentation
 english.Launch=Launch LuxNotes
 spanish.TaskDesktop=Crear un acceso directo en el escritorio
 spanish.GroupAssociate=Asociaciones de archivos
-spanish.GroupDocs=Documentación
+spanish.GroupDocs=DocumentaciÃ³n
 spanish.Launch=Iniciar LuxNotes
 
 [Tasks]

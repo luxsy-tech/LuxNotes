@@ -30,6 +30,38 @@ pub struct Release {
     pub asset_name: String,
 }
 
+/// Chooses the asset the self-updater should swap in.
+///
+/// A release carries both `LuxNotes-Setup-*.exe` (the installer, for new
+/// installs) and `luxnotes.exe` (the application, for in-app updates). The
+/// updater must pick the application: replacing the installed executable with
+/// the installer would break it. Names containing "setup" are never binaries
+/// as far as the updater is concerned.
+fn select_binary_asset<'a>(assets: &'a [(String, String)]) -> Option<(&'a str, &'a str)> {
+    const NOT_A_BINARY: u8 = u8::MAX;
+    let mut best: Option<(u8, usize)> = None;
+    for (i, (name, url)) in assets.iter().enumerate() {
+        if url.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let rank = if lower == "luxnotes.exe" {
+            0
+        } else if lower.ends_with(".exe") && !lower.contains("setup") {
+            1
+        } else {
+            NOT_A_BINARY
+        };
+        if rank == NOT_A_BINARY {
+            continue;
+        }
+        if best.map_or(true, |(r, _)| rank < r) {
+            best = Some((rank, i));
+        }
+    }
+    best.map(|(_, i)| (assets[i].0.as_str(), assets[i].1.as_str()))
+}
+
 /// The newest release that is actually newer than `current`.
 pub fn check(current: &str) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
@@ -71,40 +103,21 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
     let mut asset_url = None;
     let mut asset_name = String::new();
     if let Some(assets) = assets {
-        // Lower rank wins.
-        const NOT_A_BINARY: u8 = u8::MAX;
-        let mut best: Option<(String, String, u8)> = None;
-        for a in assets {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let dl = a
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if dl.is_empty() {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            let rank = if lower == "luxnotes.exe" {
-                0
-            } else if lower.ends_with(".exe") && !lower.contains("setup") {
-                1
-            } else {
-                NOT_A_BINARY
-            };
-            if rank == NOT_A_BINARY {
-                continue;
-            }
-            let better = match &best {
-                None => true,
-                Some((_, _, r)) => rank < *r,
-            };
-            if better {
-                best = Some((name.to_string(), dl.to_string(), rank));
-            }
-        }
-        if let Some((name, dl, _)) = best {
-            asset_name = name;
-            asset_url = Some(dl);
+        let candidates: Vec<(String, String)> = assets
+            .iter()
+            .map(|a| {
+                (
+                    a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    a.get("browser_download_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        if let Some((name, url)) = select_binary_asset(&candidates) {
+            asset_name = name.to_string();
+            asset_url = Some(url.to_string());
         }
     }
 
@@ -245,5 +258,79 @@ fn network_error(e: ureq::Error) -> String {
             other => format!("GitHub answered with status {other}"),
         },
         other => format!("no connection: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str) -> (String, String) {
+        (name.to_string(), format!("https://example.invalid/{name}"))
+    }
+
+    /// A release ships the installer *and* the application. The updater has to
+    /// take the application: swapping in the installer would replace the
+    /// executable with a setup program.
+    #[test]
+    fn updater_picks_the_application_not_the_installer() {
+        for names in [
+            vec!["LuxNotes-Setup-1.3.0.exe", "luxnotes.exe"],
+            vec!["luxnotes.exe", "LuxNotes-Setup-1.3.0.exe"],
+            vec!["LuxNotes-Setup-1.3.0.exe", "LUXNOTES.EXE", "README.md"],
+        ] {
+            let assets: Vec<(String, String)> = names.iter().map(|n| asset(n)).collect();
+            let picked = select_binary_asset(&assets)
+                .unwrap_or_else(|| panic!("no asset picked from {names:?}"));
+            assert_eq!(
+                picked.0.to_ascii_lowercase(),
+                "luxnotes.exe",
+                "wrong asset picked from {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn updater_ignores_installers_and_non_binaries() {
+        let assets: Vec<(String, String)> =
+            ["LuxNotes-Setup-1.3.0.exe", "README.md", "icon.svg"]
+                .iter()
+                .map(|n| asset(n))
+                .collect();
+        assert!(
+            select_binary_asset(&assets).is_none(),
+            "an installer must never be selected as the update payload"
+        );
+    }
+
+    #[test]
+    fn updater_falls_back_to_an_unnamed_executable() {
+        let assets: Vec<(String, String)> =
+            ["luxnotes-win-x64.exe", "LuxNotes-Setup-1.3.0.exe"]
+                .iter()
+                .map(|n| asset(n))
+                .collect();
+        assert_eq!(
+            select_binary_asset(&assets).unwrap().0,
+            "luxnotes-win-x64.exe"
+        );
+    }
+
+    #[test]
+    fn updater_skips_assets_without_a_download_url() {
+        let mut assets = vec![asset("luxnotes.exe")];
+        assets[0].1 = String::new();
+        assets.push(asset("other.exe"));
+        assert_eq!(select_binary_asset(&assets).unwrap().0, "other.exe");
+    }
+
+    #[test]
+    fn version_comparison() {
+        assert!(is_newer("1.1.0", "1.0.0"));
+        assert!(is_newer("v2.0.0", "1.9.9"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(!is_newer("0.9.0", "1.0.0"));
+        assert!(is_newer("1.0.1", "1.0.0"));
+        assert!(!is_newer("1.0", "1.0.1"));
     }
 }
