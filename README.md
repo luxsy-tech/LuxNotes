@@ -135,8 +135,15 @@ ISCC installer\setup.iss      # nach Inno Setup 6, https://jrsoftware.org/isinfo
 Silent-Installation für Verteilungsskripte:
 
 ```
-LuxNotes-Setup-1.3.0.exe /VERYSILENT /NORESTART /TASKS=associate
+LuxNotes_Setup_1.3.2.exe /VERYSILENT /NORESTART /TASKS=associate
 ```
+
+**Namenskonvention der Release-Assets:** GitHub listet Assets nach Namen
+sortiert, und ältere Clients (bis 1.3.1) nehmen für die Selbstaktualisierung
+das *erste* `.exe`-Asset. Deshalb muss die Anwendungs-Binary **vor** dem
+Installer einsortieren: sie heißt `LuxNotes.exe` und der Installer
+`LuxNotes_Setup_<version>.exe` (`.` < `_`). Beibehalten, sonst ersetzt ein
+Update die installierte App durch den Installer.
 
 ## Bauen
 

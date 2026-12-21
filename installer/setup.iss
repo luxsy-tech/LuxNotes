@@ -5,11 +5,11 @@
 ;
 ;   ISCC installer\setup.iss
 ;
-; Output: dist\LuxNotes-Setup-<version>.exe
+; Output: dist\LuxNotes_Setup_<version>.exe
 ; ---------------------------------------------------------------------------
 
 #define AppName     "LuxNotes"
-#define AppVersion  "1.3.1"
+#define AppVersion  "1.3.2"
 #define AppPublisher "LuxNotes"
 #define AppExe      "luxnotes.exe"
 #define AppId       "A6FB7BB9-8FA2-4EB8-8654-A39350653D3A"
@@ -27,7 +27,7 @@ DefaultGroupName={#AppName}
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 OutputDir=..\dist
-OutputBaseFilename=LuxNotes-Setup-{#AppVersion}
+OutputBaseFilename=LuxNotes_Setup_{#AppVersion}
 SetupIconFile=..\assets\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
