@@ -64,12 +64,16 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
         .unwrap_or(&format!("https://github.com/{REPO}/releases"))
         .to_string();
 
-    // Prefer a Windows executable, otherwise fall back to any binary asset.
+    // Pick the asset the self-updater can swap in: the application binary.
+    // A release also carries the installer (LuxNotes-Setup-x.y.z.exe), which
+    // must NOT be downloaded as a replacement for the executable.
     let assets = value.get("assets").and_then(|v| v.as_array());
     let mut asset_url = None;
     let mut asset_name = String::new();
     if let Some(assets) = assets {
-        let mut best: Option<(String, String, bool)> = None;
+        // Lower rank wins.
+        const NOT_A_BINARY: u8 = u8::MAX;
+        let mut best: Option<(String, String, u8)> = None;
         for a in assets {
             let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let dl = a
@@ -79,13 +83,23 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
             if dl.is_empty() {
                 continue;
             }
-            let is_exe = name.to_ascii_lowercase().ends_with(".exe");
+            let lower = name.to_ascii_lowercase();
+            let rank = if lower == "luxnotes.exe" {
+                0
+            } else if lower.ends_with(".exe") && !lower.contains("setup") {
+                1
+            } else {
+                NOT_A_BINARY
+            };
+            if rank == NOT_A_BINARY {
+                continue;
+            }
             let better = match &best {
                 None => true,
-                Some((_, _, was_exe)) => is_exe && !*was_exe,
+                Some((_, _, r)) => rank < *r,
             };
             if better {
-                best = Some((name.to_string(), dl.to_string(), is_exe));
+                best = Some((name.to_string(), dl.to_string(), rank));
             }
         }
         if let Some((name, dl, _)) = best {

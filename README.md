@@ -118,6 +118,26 @@ luxnotes render notiz.md
 
 ---
 
+## Installer (Windows)
+
+Das ausgelieferte Artefakt ist ein Installer, keine lose Binary. Er legt
+LuxNotes im Programmordner ab, legt Einträge im Startmenü an, registriert
+Markdown-Dateien (`*.md`, `*.markdown`, `*.mdown`) für „Öffnen mit" und bringt
+einen Deinstaller mit. Die Installationssprache folgt dem System (Deutsch,
+Englisch, Spanisch).
+
+```bash
+cargo build --release
+ISCC installer\setup.iss      # nach Inno Setup 6, https://jrsoftware.org/isinfo.php
+# -> dist/LuxNotes-Setup-<version>.exe
+```
+
+Silent-Installation für Verteilungsskripte:
+
+```
+LuxNotes-Setup-1.3.0.exe /VERYSILENT /NORESTART /TASKS=associate
+```
+
 ## Bauen
 
 Voraussetzungen: [Rust](https://rustup.rs) (1.80+).

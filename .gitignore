@@ -1,6 +1,9 @@
 # Build output
 /target/
 
+# Generated installers (rebuild with `ISCC installer/setup.iss`)
+/dist/
+
 # Generated export samples (recreate with `luxnotes export samples/demo.md --all`)
 /samples/out/
 
