@@ -1,6 +1,6 @@
 [package]
 name = "luxnotes"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "Markdown reader with clean rendered + plain text view, image support, dark mode and PDF/HTML/TXT export"
 authors = ["LuxNotes"]
@@ -15,7 +15,13 @@ egui = "0.31"
 rfd = "0.15"
 pulldown-cmark = "0.13"
 image = "0.25"
-printpdf = { version = "0.7", features = ["font_subsetting"] }
+printpdf = { version = "0.14", default-features = false, features = [
+    # JPEG re-encoding of embedded images keeps the PDF small
+    "images",
+    "jpeg",
+    # font subsetting (PdfSaveOptions::subset_fonts) needs the text layout engine
+    "text_layout",
+] }
 ttf-parser = "0.25"
 ureq = "2"
 serde_json = "1"

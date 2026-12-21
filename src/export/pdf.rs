@@ -1,23 +1,31 @@
-//! Markdown -> PDF via `printpdf`, with a small hand-rolled layout engine.
+﻿//! Markdown -> PDF via `printpdf`, with a small hand-rolled layout engine.
 //!
 //! The engine works from the same AST as the screen renderer. It measures text
 //! with `ttf-parser`, breaks lines greedily and paginates automatically.
+//!
+//! printpdf 0.14 builds a PDF out of a list of content-stream [`Op`]erators per
+//! page instead of a "current layer" you draw onto, so every drawing primitive
+//! here emits operators into `Writer::ops`. When a page is full the operators
+//! are wrapped in a [`PdfPage`] and a new page is started.
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use printpdf::{
-    path::{PaintMode, WindingOrder},
-    Actions, BorderArray, Color, ColorArray, ColorBits, ColorSpace, HighlightingMode, Image,
-    ImageFilter, ImageTransform, ImageXObject, IndirectFontRef, Line as PdfLine, LinkAnnotation,
-    Mm, PdfDocument, PdfDocumentReference, PdfLayerIndex, PdfLayerReference, PdfPageIndex, Point,
-    Polygon, Px, Rect, Rgb,
+    Actions, BorderArray, Color, ColorArray, FontId, HighlightingMode, ImageOptimizationOptions,
+    Line, LinePoint, LinkAnnotation, Mm, Op, PaintMode, ParsedFont, PdfDocument, PdfFontHandle,
+    PdfPage, PdfSaveOptions, Point, Polygon, PolygonRing, Pt, RawImage, RawImageData,
+    RawImageFormat, Rect, Rgb, TextItem, WindingOrder, XObjectTransform,
 };
 
 use crate::fonts::{load_fonts, Face};
 use crate::markdown::ast::{plain, Block, Document, Inline};
 
 const PT_TO_MM: f32 = 25.4 / 72.0;
+
+/// Millimeters to points â€” `Rect` and `Pt` based fields want points.
+fn mm(v: f32) -> Pt {
+    Pt(v * 72.0 / 25.4)
+}
 
 const BODY_SIZE: f32 = 11.0;
 const BODY: [f32; 3] = [0.11, 0.13, 0.16];
@@ -148,34 +156,44 @@ impl Flattener {
             match i {
                 Inline::Text(t) => self.push(t, style),
                 Inline::Code(t) => {
-                    let mut s = style.clone();
-                    s.face = Face::Mono;
-                    s.size = style.size * 0.92;
-                    s.color = CODE_FG;
+                    let s = Style {
+                        face: Face::Mono,
+                        size: style.size * 0.92,
+                        color: CODE_FG,
+                        ..style.clone()
+                    };
                     self.push(t, &s);
                 }
                 Inline::Emph(k) => {
-                    let mut s = style.clone();
-                    s.face = italic_face(style.face);
+                    let s = Style {
+                        face: italic_face(style.face),
+                        ..style.clone()
+                    };
                     self.inlines(k, &s);
                 }
                 Inline::Strong(k) => {
-                    let mut s = style.clone();
-                    s.face = bold_face(style.face);
+                    let s = Style {
+                        face: bold_face(style.face),
+                        ..style.clone()
+                    };
                     self.inlines(k, &s);
                 }
                 Inline::Strike(k) => {
-                    let mut s = style.clone();
-                    s.strike = true;
+                    let s = Style {
+                        strike: true,
+                        ..style.clone()
+                    };
                     self.inlines(k, &s);
                 }
                 Inline::Link {
                     dest, children, ..
                 } => {
-                    let mut s = style.clone();
-                    s.color = LINK;
-                    s.underline = true;
-                    s.link = Some(dest.clone());
+                    let s = Style {
+                        color: LINK,
+                        underline: true,
+                        link: Some(dest.clone()),
+                        ..style.clone()
+                    };
                     self.inlines(children, &s);
                 }
                 Inline::Image { dest, alt, .. } => {
@@ -237,7 +255,7 @@ impl Metrics {
 }
 
 struct FaceRes {
-    font: IndirectFontRef,
+    id: FontId,
     metrics: Metrics,
 }
 
@@ -246,9 +264,12 @@ struct FaceRes {
 // ---------------------------------------------------------------------------
 
 struct Writer {
-    doc: PdfDocumentReference,
-    page: PdfPageIndex,
-    layer: PdfLayerIndex,
+    doc: PdfDocument,
+    /// Finished pages, in order.
+    pages: Vec<PdfPage>,
+    /// Operators of the page being built.
+    ops: Vec<Op>,
+    /// Cursor from the top of the page, in millimeters.
     y: f32,
     opts: PdfOptions,
     f_regular: FaceRes,
@@ -261,19 +282,16 @@ struct Writer {
 
 impl Writer {
     fn new(opts: PdfOptions, set: crate::fonts::FontSet) -> Result<Self, String> {
-        let (doc, page, layer) = PdfDocument::new(opts.title.clone(), Mm(opts.page_w), Mm(opts.page_h), "Content");
-        let doc = doc
-            .with_title(opts.title.clone())
-            .with_author(opts.author.clone())
-            .with_creator("LuxNotes");
+        let mut doc = PdfDocument::new(&opts.title);
+        doc.metadata.info.author = opts.author.clone();
+        let mut fw = Vec::new();
 
-        let mk = |bytes: Vec<u8>| -> Result<FaceRes, String> {
+        let mut mk = |bytes: Vec<u8>| -> Result<FaceRes, String> {
             let metrics = Metrics::new(&bytes)?;
-            // subsetting keeps only the glyphs that are actually used
-            let font = doc
-                .add_external_font_with_subsetting(Cursor::new(bytes), true)
-                .map_err(|e| format!("cannot register font: {e:?}"))?;
-            Ok(FaceRes { font, metrics })
+            let parsed = ParsedFont::from_bytes(&bytes, 0, &mut fw)
+                .ok_or_else(|| "cannot parse font".to_string())?;
+            let id = doc.add_font(&parsed);
+            Ok(FaceRes { id, metrics })
         };
 
         let f_regular = mk(set.regular)?;
@@ -286,8 +304,8 @@ impl Writer {
         let y = opts.page_h - opts.margin;
         Ok(Self {
             doc,
-            page,
-            layer,
+            pages: Vec::new(),
+            ops: Vec::new(),
             y,
             opts,
             f_regular,
@@ -310,20 +328,18 @@ impl Writer {
         }
     }
 
-    fn layer(&self) -> PdfLayerReference {
-        self.doc.get_page(self.page).get_layer(self.layer)
-    }
-
     fn content_width(&self) -> f32 {
         self.opts.page_w - 2.0 * self.opts.margin
     }
 
+    fn op(&mut self, o: Op) {
+        self.ops.push(o);
+    }
+
     fn new_page(&mut self) {
-        let (p, l) = self
-            .doc
-            .add_page(Mm(self.opts.page_w), Mm(self.opts.page_h), "Content");
-        self.page = p;
-        self.layer = l;
+        let ops = std::mem::take(&mut self.ops);
+        self.pages
+            .push(PdfPage::new(Mm(self.opts.page_w), Mm(self.opts.page_h), ops));
         self.y = self.opts.page_h - self.opts.margin;
     }
 
@@ -337,7 +353,147 @@ impl Writer {
         self.face(style.face).metrics.width(text, style.size) * PT_TO_MM
     }
 
-    // -- layout ------------------------------------------------------------
+    fn rgb(col: [f32; 3]) -> Color {
+        Color::Rgb(Rgb {
+            r: col[0],
+            g: col[1],
+            b: col[2],
+            icc_profile: None,
+        })
+    }
+
+    // -- text ---------------------------------------------------------------
+
+    /// Draws one already-positioned text run at a baseline.
+    fn show_text(&mut self, text: &str, style: &Style, x: f32, baseline: f32) {
+        if text.is_empty() {
+            return;
+        }
+        let font = PdfFontHandle::External(self.face(style.face).id.clone());
+        self.op(Op::SetFillColor {
+            col: Self::rgb(style.color),
+        });
+        self.op(Op::StartTextSection);
+        self.op(Op::SetFont {
+            font,
+            size: Pt(style.size),
+        });
+        self.op(Op::SetTextCursor {
+            pos: Point::new(Mm(x), Mm(baseline)),
+        });
+        self.op(Op::ShowText {
+            items: vec![TextItem::Text(text.to_string())],
+        });
+        self.op(Op::EndTextSection);
+    }
+
+    /// Draws a single already-wrapped line at the current `y` (top of line box).
+    fn draw_line(&mut self, runs: &[Run], x_left: f32) {
+        if runs.is_empty() {
+            return;
+        }
+        let size = runs.iter().map(|r| r.style.size).fold(0.0f32, f32::max);
+        let ascent = self.face(runs[0].style.face).metrics.ascent(size) * PT_TO_MM;
+        let baseline = self.y - ascent;
+
+        let mut x = x_left;
+        for r in runs {
+            let w_mm = self.measure(&r.text, &r.style);
+            self.show_text(&r.text, &r.style, x, baseline);
+
+            if r.style.underline {
+                let yy = baseline + 0.7;
+                self.stroke_line(x, yy, x + w_mm, yy, r.style.color, 0.35);
+            }
+            if r.style.strike {
+                let yy = baseline + r.style.size * PT_TO_MM * 0.32;
+                self.stroke_line(x, yy, x + w_mm, yy, r.style.color, 0.35);
+            }
+            if let Some(url) = r.style.link.clone() {
+                let top = baseline + r.style.size * PT_TO_MM * 0.36;
+                let bottom = baseline - r.style.size * PT_TO_MM * 0.22;
+                self.op(Op::LinkAnnotation {
+                    link: LinkAnnotation {
+                        rect: Rect::from_xywh(
+                            mm(x),
+                            mm(bottom),
+                            mm(w_mm),
+                            mm(top - bottom),
+                        ),
+                        actions: Actions::uri(url),
+                        border: BorderArray::default(),
+                        color: ColorArray::default(),
+                        highlighting: HighlightingMode::default(),
+                        contents: None,
+                    },
+                });
+            }
+            x += w_mm;
+        }
+    }
+
+    // -- graphics -----------------------------------------------------------
+
+    fn stroke_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: [f32; 3], thickness: f32) {
+        self.op(Op::SetOutlineColor {
+            col: Self::rgb(color),
+        });
+        self.op(Op::SetOutlineThickness {
+            pt: Pt(thickness / PT_TO_MM),
+        });
+        self.op(Op::DrawLine {
+            line: Line {
+                points: vec![
+                    LinePoint {
+                        p: Point::new(Mm(x1), Mm(y1)),
+                        bezier: false,
+                    },
+                    LinePoint {
+                        p: Point::new(Mm(x2), Mm(y2)),
+                        bezier: false,
+                    },
+                ],
+                is_closed: false,
+            },
+        });
+    }
+
+    fn fill_rect(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: [f32; 3]) {
+        self.op(Op::SetFillColor {
+            col: Self::rgb(color),
+        });
+        self.op(Op::DrawRectangle {
+            rectangle: Rect {
+                x: mm(x1),
+                y: mm(y1),
+                width: mm(x2 - x1),
+                height: mm(y2 - y1),
+                mode: Some(PaintMode::Fill),
+                winding_order: None,
+            },
+        });
+    }
+
+    fn stroke_rect(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: [f32; 3], thickness: f32) {
+        self.op(Op::SetOutlineColor {
+            col: Self::rgb(color),
+        });
+        self.op(Op::SetOutlineThickness {
+            pt: Pt(thickness / PT_TO_MM),
+        });
+        self.op(Op::DrawRectangle {
+            rectangle: Rect {
+                x: mm(x1),
+                y: mm(y1),
+                width: mm(x2 - x1),
+                height: mm(y2 - y1),
+                mode: Some(PaintMode::Stroke),
+                winding_order: None,
+            },
+        });
+    }
+
+    // -- layout -------------------------------------------------------------
 
     /// Greedily breaks `runs` into lines no wider than `max_w` (mm).
     fn wrap_runs(&self, runs: &[Run], max_w: f32) -> Vec<Vec<Run>> {
@@ -403,73 +559,6 @@ impl Writer {
         lines
     }
 
-    /// Draws a single already-wrapped line at the current `y` (top of line box).
-    fn draw_line(&mut self, runs: &[Run], x_left: f32) {
-        if runs.is_empty() {
-            return;
-        }
-        let size = runs.iter().map(|r| r.style.size).fold(0.0f32, f32::max);
-        let ascent = self.face(runs[0].style.face).metrics.ascent(size) * PT_TO_MM;
-        let baseline = self.y - ascent;
-
-        let mut x = x_left;
-        for r in runs {
-            let fr = self.face(r.style.face);
-            let w_mm = fr.metrics.width(&r.text, r.style.size) * PT_TO_MM;
-            let layer = self.layer();
-            layer.set_fill_color(Color::Rgb(Rgb::new(
-                r.style.color[0],
-                r.style.color[1],
-                r.style.color[2],
-                None,
-            )));
-            layer.use_text(r.text.as_str(), r.style.size, Mm(x), Mm(baseline), &fr.font);
-
-            if r.style.underline {
-                let yy = baseline + 0.7;
-                self.stroke_line(x, yy, x + w_mm, yy, r.style.color, 0.35);
-            }
-            if r.style.strike {
-                let yy = baseline + r.style.size * PT_TO_MM * 0.32;
-                self.stroke_line(x, yy, x + w_mm, yy, r.style.color, 0.35);
-            }
-            if let Some(url) = r.style.link.clone() {
-                let top = baseline + r.style.size * PT_TO_MM * 0.36;
-                let bottom = baseline - r.style.size * PT_TO_MM * 0.22;
-                let layer = self.layer();
-                layer.add_link_annotation(LinkAnnotation::new(
-                    Rect::new(Mm(x), Mm(bottom), Mm(x + w_mm), Mm(top)),
-                    Some(BorderArray::default()),
-                    Some(ColorArray::default()),
-                    Actions::uri(url),
-                    Some(HighlightingMode::Invert),
-                ));
-            }
-            x += w_mm;
-        }
-    }
-
-    fn stroke_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: [f32; 3], thickness: f32) {
-        let layer = self.layer();
-        layer.set_outline_color(Color::Rgb(Rgb::new(color[0], color[1], color[2], None)));
-        layer.set_outline_thickness(thickness);
-        layer.add_line(PdfLine {
-            points: vec![
-                (Point::new(Mm(x1), Mm(y1)), false),
-                (Point::new(Mm(x2), Mm(y2)), false),
-            ],
-            is_closed: false,
-        });
-    }
-
-    fn fill_rect(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: [f32; 3]) {
-        let layer = self.layer();
-        layer.set_fill_color(Color::Rgb(Rgb::new(color[0], color[1], color[2], None)));
-        layer.add_rect(Rect::new(Mm(x1), Mm(y1), Mm(x2), Mm(y2)).with_mode(PaintMode::Fill));
-    }
-
-    // -- blocks ------------------------------------------------------------
-
     fn render_blocks(&mut self, blocks: &[Block], x_left: f32, width: f32) {
         for b in blocks {
             self.render_block(b, x_left, width);
@@ -526,10 +615,16 @@ impl Writer {
                 let top_before = self.y;
                 let indent = 6.0;
                 self.render_blocks(inner, x_left + indent, width - indent);
-                // left accent bar
                 let y_bottom = self.y.max(self.opts.margin + 1.0);
                 if top_before > y_bottom {
-                    self.stroke_line(x_left + 1.6, y_bottom + 1.0, x_left + 1.6, top_before - 1.0, RULE, 1.6);
+                    self.stroke_line(
+                        x_left + 1.6,
+                        y_bottom + 1.0,
+                        x_left + 1.6,
+                        top_before - 1.0,
+                        RULE,
+                        1.6,
+                    );
                 }
                 self.y -= 2.4;
             }
@@ -546,7 +641,7 @@ impl Writer {
                         n += 1;
                         m
                     } else {
-                        "•".to_string()
+                        "â€¢".to_string()
                     };
                     self.render_item(item, &marker, x_left, width);
                 }
@@ -590,15 +685,13 @@ impl Writer {
                     color: MUTED,
                     ..Default::default()
                 };
-                let runs = vec![
-                    Run {
-                        text: format!("[{label}] "),
-                        style: Style {
-                            face: Face::BoldItalic,
-                            ..style.clone()
-                        },
+                let runs = vec![Run {
+                    text: format!("[{label}] "),
+                    style: Style {
+                        face: Face::BoldItalic,
+                        ..style
                     },
-                ];
+                }];
                 self.render_runs(&runs, x_left + 4.0, width - 4.0, 1.45);
                 self.render_blocks(blocks, x_left + 4.0, width - 4.0);
                 self.y -= 1.6;
@@ -606,7 +699,13 @@ impl Writer {
         }
     }
 
-    fn render_item(&mut self, item: &crate::markdown::ast::ListItem, marker: &str, x_left: f32, width: f32) {
+    fn render_item(
+        &mut self,
+        item: &crate::markdown::ast::ListItem,
+        marker: &str,
+        x_left: f32,
+        width: f32,
+    ) {
         let style = Style {
             face: Face::Regular,
             size: BODY_SIZE,
@@ -616,7 +715,7 @@ impl Writer {
         let line_h = BODY_SIZE * 1.55 * PT_TO_MM;
         let ascent = self.face(Face::Regular).metrics.ascent(BODY_SIZE) * PT_TO_MM;
 
-        let is_bullet = marker == "•";
+        let is_bullet = marker == "â€¢";
         let marker_style = Style {
             face: Face::Bold,
             ..style.clone()
@@ -639,15 +738,7 @@ impl Writer {
         if is_bullet {
             self.draw_bullet(x_left + 1.2, mid_y, 0.85, BODY);
         } else {
-            let layer = self.layer();
-            layer.set_fill_color(Color::Rgb(Rgb::new(MUTED[0], MUTED[1], MUTED[2], None)));
-            layer.use_text(
-                marker,
-                BODY_SIZE,
-                Mm(x_left),
-                Mm(baseline),
-                &self.face(Face::Bold).font,
-            );
+            self.show_text(marker, &marker_style, x_left, baseline);
         }
 
         if let Some(checked) = item.checked {
@@ -675,32 +766,36 @@ impl Writer {
     /// Draws a filled round bullet.
     fn draw_bullet(&mut self, cx: f32, cy: f32, r: f32, color: [f32; 3]) {
         const N: usize = 20;
-        let points: Vec<(Point, bool)> = (0..N)
+        let points: Vec<LinePoint> = (0..N)
             .map(|i| {
                 let a = i as f32 / N as f32 * std::f32::consts::TAU;
-                (
-                    Point::new(Mm(cx + r * a.cos()), Mm(cy + r * a.sin())),
-                    false,
-                )
+                LinePoint {
+                    p: Point::new(Mm(cx + r * a.cos()), Mm(cy + r * a.sin())),
+                    bezier: false,
+                }
             })
             .collect();
-        let layer = self.layer();
-        layer.set_fill_color(Color::Rgb(Rgb::new(color[0], color[1], color[2], None)));
-        layer.add_polygon(Polygon {
-            rings: vec![points],
-            mode: PaintMode::Fill,
-            winding_order: WindingOrder::NonZero,
+        self.op(Op::SetFillColor {
+            col: Self::rgb(color),
+        });
+        self.op(Op::DrawPolygon {
+            polygon: Polygon {
+                rings: vec![PolygonRing { points }],
+                mode: PaintMode::Fill,
+                winding_order: WindingOrder::NonZero,
+            },
         });
     }
 
     /// Draws a task-list checkbox, optionally ticked.
     fn draw_checkbox(&mut self, x: f32, y_bottom: f32, size: f32, checked: bool) {
-        let layer = self.layer();
-        layer.set_outline_color(Color::Rgb(Rgb::new(0.45, 0.48, 0.53, None)));
-        layer.set_outline_thickness(0.6);
-        layer.add_rect(
-            Rect::new(Mm(x), Mm(y_bottom), Mm(x + size), Mm(y_bottom + size))
-                .with_mode(PaintMode::Stroke),
+        self.stroke_rect(
+            x,
+            y_bottom,
+            x + size,
+            y_bottom + size,
+            [0.45, 0.48, 0.53],
+            0.6,
         );
         if checked {
             let tick = [0.10, 0.42, 0.22];
@@ -728,7 +823,6 @@ impl Writer {
 
         for line in &lines {
             self.ensure(line_h);
-            // background band + accent bar
             let y_top = self.y;
             let y_bottom = y_top - line_h;
             self.fill_rect(x_left, y_bottom, x_left + width, y_top, CODE_BG);
@@ -795,7 +889,6 @@ impl Writer {
         (0..cols)
             .map(|i| {
                 let segs = cells.get(i).map(|c| flatten(c, style)).unwrap_or_default();
-                // flatten() may yield image segments; keep only text runs
                 let mut runs: Vec<Run> = Vec::new();
                 for s in segs {
                     if let Seg::Text(r) = s {
@@ -904,79 +997,66 @@ impl Writer {
             }
         };
 
-        // 200 dpi is plenty for on-screen and print reading; it also keeps the
-        // exported PDF small even when the source photo is huge.
-        const MAX_PX: u32 = 1400;
-        let img = if src.width() > MAX_PX || src.height() > MAX_PX {
-            src.resize(MAX_PX, MAX_PX, image::imageops::FilterType::Lanczos3)
+        // Flatten transparency onto white and scale the photo down before it
+        // becomes a PDF image: the placement below is computed from the pixel
+        // size, so the pixels handed to printpdf must be the final ones.
+        let src = if src.width() > 1400 || src.height() > 1400 {
+            src.resize(1400, 1400, image::imageops::FilterType::Triangle)
         } else {
             src
         };
-
-        // Flatten transparency onto white, then JPEG-encode.
-        let rgba = img.to_rgba8();
+        let rgba = src.to_rgba8();
         let (pw, ph) = (rgba.width(), rgba.height());
         if pw < 1 || ph < 1 {
             return;
         }
-        let mut flat = image::RgbImage::new(pw, ph);
-        for (x, y, p) in rgba.enumerate_pixels() {
+        let mut rgb_bytes = Vec::with_capacity(pw as usize * ph as usize * 3);
+        for p in rgba.pixels() {
             let a = p[3] as u32;
             let blend = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
-            flat.put_pixel(x, y, image::Rgb([blend(p[0]), blend(p[1]), blend(p[2])]));
+            rgb_bytes.push(blend(p[0]));
+            rgb_bytes.push(blend(p[1]));
+            rgb_bytes.push(blend(p[2]));
         }
 
-        let mut encoded: Vec<u8> = Vec::new();
-        let jpeg_ok = image::DynamicImage::ImageRgb8(flat)
-            .write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Jpeg)
-            .is_ok();
-        let (image_data, filter) = if jpeg_ok {
-            (encoded, Some(ImageFilter::DCT))
-        } else {
-            (rgba_to_raw(&rgba), None)
-        };
-
-        let pw = pw as f32;
-        let ph = ph as f32;
+        let pw_f = pw as f32;
+        let ph_f = ph as f32;
         let mut w_mm = max_w.min(175.0);
-        let natural = pw / 96.0 * 25.4;
+        let natural = pw_f / 96.0 * 25.4;
         if natural < w_mm {
             w_mm = natural.max(12.0);
         }
-        let mut h_mm = w_mm * ph / pw;
+        let mut h_mm = w_mm * ph_f / pw_f;
         const MAX_H: f32 = 185.0;
         if h_mm > MAX_H {
             h_mm = MAX_H;
-            w_mm = h_mm * pw / ph;
+            w_mm = h_mm * pw_f / ph_f;
         }
 
         self.ensure(h_mm + 6.0);
         let y_bottom = self.y - h_mm;
-        let dpi = pw * 25.4 / w_mm;
+        let dpi = pw_f * 25.4 / w_mm;
 
-        let xobj = ImageXObject {
-            width: Px(rgba.width() as usize),
-            height: Px(rgba.height() as usize),
-            color_space: ColorSpace::Rgb,
-            bits_per_component: ColorBits::Bit8,
-            interpolate: true,
-            image_data,
-            image_filter: filter,
-            smask: None,
-            clipping_bbox: None,
+        let raw = RawImage {
+            pixels: RawImageData::U8(rgb_bytes),
+            width: pw as usize,
+            height: ph as usize,
+            data_format: RawImageFormat::RGB8,
+            tag: Vec::new(),
         };
-        let image = Image::from(xobj);
-        image.add_to_layer(
-            self.layer(),
-            ImageTransform {
-                translate_x: Some(Mm(x_left)),
-                translate_y: Some(Mm(y_bottom)),
+        let id = self.doc.add_image(&raw);
+        self.op(Op::UseXobject {
+            id,
+            transform: XObjectTransform {
+                translate_x: Some(Mm(x_left).into()),
+                translate_y: Some(Mm(y_bottom).into()),
                 rotate: None,
                 scale_x: None,
                 scale_y: None,
                 dpi: Some(dpi),
+                no_auto_scale: false,
             },
-        );
+        });
 
         self.y = y_bottom - 4.0;
     }
@@ -1012,27 +1092,33 @@ impl Writer {
         }
     }
 
-    fn finish(self) -> Result<Vec<u8>, String> {
-        self.doc
-            .save_to_bytes()
-            .map_err(|e| format!("cannot write PDF: {e:?}"))
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        self.new_page();
+        let pages = std::mem::take(&mut self.pages);
+        let mut doc = self.doc;
+        doc.with_pages(pages);
+
+        let save = PdfSaveOptions {
+            optimize: true,
+            subset_fonts: true,
+            secure: true,
+            image_optimization: Some(ImageOptimizationOptions {
+                quality: Some(0.82),
+                // The images are already scaled by `render_image`; letting
+                // printpdf scale them again would break the dpi used to place
+                // them, so only the compression is wanted here.
+                max_image_size: Some("4gb".to_string()),
+                ..Default::default()
+            }),
+        };
+        let mut warnings = Vec::new();
+        Ok(doc.save(&save, &mut warnings))
     }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Flattens an RGBA buffer to packed RGB (used only when JPEG encoding fails).
-fn rgba_to_raw(rgba: &image::RgbaImage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.width() as usize * rgba.height() as usize * 3);
-    for p in rgba.pixels() {
-        out.push(p[0]);
-        out.push(p[1]);
-        out.push(p[2]);
-    }
-    out
-}
 
 fn atoms_to_runs(atoms: Vec<Atom>) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
@@ -1069,9 +1155,6 @@ fn split_tokens(s: &str) -> Vec<(&str, bool)> {
 }
 
 fn resolve_path(dest: &str, base: Option<&Path>) -> PathBuf {
-    if dest.starts_with("data:") {
-        return PathBuf::from(dest);
-    }
     let p = Path::new(dest);
     if p.is_absolute() {
         return p.to_path_buf();
@@ -1098,4 +1181,155 @@ fn strip_tags(html: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    /// Renders the demo document, reads the PDF back in and rasterises every
+    /// page to PNG.
+    ///
+    /// Reading it back catches broken output that a byte comparison would
+    /// miss; the PNGs land in `target/pdf-check/` so the layout can be looked
+    /// at (`page-1.png`, `page-2.png`, ...).
+    #[test]
+    fn demo_pdf_round_trips() {
+        let src = std::fs::read_to_string("samples/demo.md").expect("read samples/demo.md");
+        let doc = crate::markdown::parse(&src);
+        let opts = PdfOptions {
+            base_dir: Some(PathBuf::from("samples")),
+            ..Default::default()
+        };
+        let bytes = to_pdf(&doc, &opts).expect("render the PDF");
+        assert!(bytes.starts_with(b"%PDF-"), "output is not a PDF");
+
+        let mut warnings = Vec::new();
+        let parsed = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut warnings,
+        )
+        .expect("the generated PDF must parse again");
+
+        // Text of the document survives the trip.
+        let text = parsed.extract_text();
+        let all = text.iter().flatten().cloned().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "LuxNotes Handbuch",
+            "Textauszeichnung",
+            "Aufzählungen",
+            "Taskliste",
+            "Tabelle",
+        ] {
+            assert!(all.contains(needle), "missing {needle:?} in the extracted text");
+        }
+
+        // Every page can be rendered, which exercises fonts, shapes and images.
+        let out_dir = PathBuf::from("target/pdf-check");
+        std::fs::create_dir_all(&out_dir).expect("create target/pdf-check");
+
+        // The placement of the two photos: check the operators as they are
+        // written. `PdfDocument::parse` does not rebuild the image transform,
+        // so the round-trip cannot be used for this.
+        let mut probe = Writer::new(
+            PdfOptions {
+                base_dir: Some(PathBuf::from("samples")),
+                ..Default::default()
+            },
+            load_fonts().unwrap(),
+        )
+        .unwrap();
+        probe.render_blocks(&doc.blocks, probe.opts.margin, probe.content_width());
+        let mut ops: Vec<&Op> = probe.ops.iter().collect();
+        for page in &probe.pages {
+            ops.extend(page.ops.iter());
+        }
+        let placed: Vec<(f32, f32, f32)> = ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::UseXobject { transform, .. } => Some((
+                    transform.translate_x.map(|p| p.0).unwrap_or(f32::NAN),
+                    transform.translate_y.map(|p| p.0).unwrap_or(f32::NAN),
+                    transform.dpi.unwrap_or(f32::NAN),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            placed.len() >= 2,
+            "expected the two photos to be placed, found {}",
+            placed.len()
+        );
+        // A4 is 595 x 842 pt; the margin is 20 mm = 56.7 pt.
+        for (x, y, dpi) in &placed {
+            println!("placed image: x={x:.1}pt y={y:.1}pt dpi={dpi:.0}");
+            assert!(
+                *x >= 50.0 && *x <= 400.0,
+                "image x position outside the text column: {x} pt"
+            );
+            assert!(
+                *y >= 50.0 && *y <= 800.0,
+                "image y position outside the page: {y} pt"
+            );
+            assert!(*dpi > 20.0, "implausible dpi: {dpi}");
+        }
+
+        let mut rendered = 0usize;
+        for (i, page) in parsed.pages.iter().enumerate() {
+            let svg = page.to_svg(
+                &parsed.resources,
+                &printpdf::PdfToSvgOptions::default(),
+                &mut warnings,
+            );
+            std::fs::write(out_dir.join(format!("page-{}.svg", i + 1)), &svg)
+                .expect("write page svg");
+            if let Some(png) = rasterise_svg(&svg) {
+                std::fs::write(out_dir.join(format!("page-{}.png", i + 1)), png)
+                    .expect("write page png");
+                rendered += 1;
+            }
+        }
+        assert_eq!(rendered, parsed.pages.len(), "every page must rasterise");
+        assert!(parsed.pages.len() >= 2, "expected several pages");
+    }
+
+    fn rasterise_svg(svg: &str) -> Option<Vec<u8>> {
+        let opt = usvg::Options::default();
+        let resolvers = usvg::Resolvers::default();
+        let tree = usvg::Tree::from_str(svg, &opt, &resolvers).ok()?;
+        let size = tree.size().to_int_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
+        // The SVG has no page background (a PDF viewer draws white), so paint
+        // it here to make the preview readable.
+        pixmap.fill(tiny_skia::Color::WHITE);
+        resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+
+        // tiny-skia is premultiplied, image viewers expect straight alpha.
+        let mut data = pixmap.take();
+        for px in data.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a > 0 && a < 255 {
+                for c in &mut px[..3] {
+                    *c = (((*c as u32) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        let img = image::RgbaImage::from_raw(size.width(), size.height(), data)?;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(out)
+    }
 }

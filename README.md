@@ -142,6 +142,15 @@ verfügbar, wird automatisch **glow** (OpenGL) versucht.
 
 ---
 
+## Sicherheit
+
+Abhängigkeiten, geprüfte CVEs und deren Bewertung stehen in
+[SECURITY.md](SECURITY.md). Kurzfassung: im ausgelieferten Windows-Build ist
+keine bekannte Schwachstelle aktiv; `lopdf` (Stack-Overflow-CVE) ist durch das
+`printpdf`-Upgrade 0.7 → 0.14 gefixt.
+
+---
+
 ## Design & Icon
 
 LuxNotes folgt dem **Luxbox-Designsystem** der Geschwisterprojekte (Luxbox,
