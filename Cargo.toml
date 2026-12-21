@@ -1,6 +1,6 @@
 [package]
 name = "luxnotes"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Markdown reader with clean rendered + plain text view, image support, dark mode and PDF/HTML/TXT export"
 authors = ["LuxNotes"]
@@ -22,9 +22,9 @@ printpdf = { version = "0.14", default-features = false, features = [
     # font subsetting (PdfSaveOptions::subset_fonts) needs the text layout engine
     "text_layout",
 ] }
-ttf-parser = "0.25"
 ureq = "2"
 serde_json = "1"
+skrifa = "0.50.0"
 
 [profile.release]
 opt-level = 2

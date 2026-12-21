@@ -16,6 +16,8 @@ use printpdf::{
     PdfPage, PdfSaveOptions, Point, Polygon, PolygonRing, Pt, RawImage, RawImageData,
     RawImageFormat, Rect, Rgb, TextItem, WindingOrder, XObjectTransform,
 };
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::fonts::{load_fonts, Face};
 use crate::markdown::ast::{plain, Block, Document, Inline};
@@ -218,45 +220,51 @@ fn flatten(inlines: &[Inline], base: &Style) -> Vec<Seg> {
 }
 
 // ---------------------------------------------------------------------------
-// Metrics
+// Font metrics
 // ---------------------------------------------------------------------------
 
-struct Metrics {
-    face: ttf_parser::Face<'static>,
-    upem: f32,
-}
-
-impl Metrics {
-    fn new(bytes: &[u8]) -> Result<Self, String> {
-        let data: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
-        let face =
-            ttf_parser::Face::parse(data, 0).map_err(|e| format!("unreadable font: {e:?}"))?;
-        Ok(Self {
-            upem: face.units_per_em() as f32,
-            face,
-        })
-    }
-
-    /// Width in points for the given nominal font size.
-    fn width(&self, text: &str, size: f32) -> f32 {
-        let mut units: i64 = 0;
-        for c in text.chars() {
-            if let Some(gid) = self.face.glyph_index(c) {
-                units += self.face.glyph_hor_advance(gid).unwrap_or(0) as i64;
-            }
-        }
-        units as f32 / self.upem * size
-    }
-
-    /// Ascender height in points.
-    fn ascent(&self, size: f32) -> f32 {
-        self.face.ascender() as f32 / self.upem * size
-    }
-}
-
+/// One typeface: the id printpdf uses to reference it, the raw file bytes
+/// (kept so the layout can measure text), and the measurement helpers.
+///
+/// `skrifa` (Google Fonts' fontations) does the measuring; it borrows the
+/// bytes instead of copying them, so the face lives as long as this struct.
 struct FaceRes {
     id: FontId,
-    metrics: Metrics,
+    data: Vec<u8>,
+}
+
+impl FaceRes {
+    fn new(id: FontId, data: Vec<u8>) -> Result<Self, String> {
+        // Fail early on a font we cannot read.
+        FontRef::from_index(&data, 0).map_err(|e| format!("unreadable font: {e:?}"))?;
+        Ok(Self { id, data })
+    }
+
+    fn font(&self) -> FontRef<'_> {
+        // Checked in `new`.
+        FontRef::from_index(&self.data, 0).expect("font parsed once already")
+    }
+
+    /// Advance width of `text` in points at the given font size.
+    fn width(&self, text: &str, size: f32) -> f32 {
+        let font = self.font();
+        let charmap = font.charmap();
+        let glyphs = font.glyph_metrics(Size::new(size), LocationRef::default());
+        let mut total = 0.0f32;
+        for c in text.chars() {
+            if let Some(gid) = charmap.map(c) {
+                total += glyphs.advance_width(gid).unwrap_or(0.0);
+            }
+        }
+        total
+    }
+
+    /// Ascender height in points at the given font size.
+    fn ascent(&self, size: f32) -> f32 {
+        self.font()
+            .metrics(Size::new(size), LocationRef::default())
+            .ascent
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -287,11 +295,10 @@ impl Writer {
         let mut fw = Vec::new();
 
         let mut mk = |bytes: Vec<u8>| -> Result<FaceRes, String> {
-            let metrics = Metrics::new(&bytes)?;
             let parsed = ParsedFont::from_bytes(&bytes, 0, &mut fw)
                 .ok_or_else(|| "cannot parse font".to_string())?;
             let id = doc.add_font(&parsed);
-            Ok(FaceRes { id, metrics })
+            FaceRes::new(id, bytes)
         };
 
         let f_regular = mk(set.regular)?;
@@ -350,7 +357,7 @@ impl Writer {
     }
 
     fn measure(&self, text: &str, style: &Style) -> f32 {
-        self.face(style.face).metrics.width(text, style.size) * PT_TO_MM
+        self.face(style.face).width(text, style.size) * PT_TO_MM
     }
 
     fn rgb(col: [f32; 3]) -> Color {
@@ -393,7 +400,7 @@ impl Writer {
             return;
         }
         let size = runs.iter().map(|r| r.style.size).fold(0.0f32, f32::max);
-        let ascent = self.face(runs[0].style.face).metrics.ascent(size) * PT_TO_MM;
+        let ascent = self.face(runs[0].style.face).ascent(size) * PT_TO_MM;
         let baseline = self.y - ascent;
 
         let mut x = x_left;
@@ -713,7 +720,7 @@ impl Writer {
             ..Default::default()
         };
         let line_h = BODY_SIZE * 1.55 * PT_TO_MM;
-        let ascent = self.face(Face::Regular).metrics.ascent(BODY_SIZE) * PT_TO_MM;
+        let ascent = self.face(Face::Regular).ascent(BODY_SIZE) * PT_TO_MM;
 
         let is_bullet = marker == "â€¢";
         let marker_style = Style {

@@ -56,11 +56,17 @@ cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
 
 ### Unmaintained crates (warnings, not vulnerabilities)
 
-`paste`, `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive` and
-`ttf-parser` are flagged as unmaintained. The one that matters to us is
-`ttf-parser` (RUSTSEC-2026-0192): it measures text for the PDF layout in
-`src/export/pdf.rs`. RustSec's recommended replacement is
-[`skrifa`](https://crates.io/crates/skrifa) (Google Fonts *fontations*).
+`paste`, `zbus_names`, `zvariant`, `zvariant_derive` and `ttf-parser` are
+flagged as unmaintained.
+
+`ttf-parser` (RUSTSEC-2026-0192) used to be ours: it measured text for the PDF
+layout in `src/export/pdf.rs`. That code now uses
+[`skrifa`](https://crates.io/crates/skrifa) (Google Fonts *fontations*),
+RustSec's recommended replacement, and the direct dependency is gone. The
+crate is still in the lockfile through **egui** (`epaint → ab_glyph →
+owned_ttf_parser → ttf-parser`), which parses fonts for the GUI; that is
+outside our control until egui changes its font stack. The produced PDF is
+byte-identical before and after the switch, so the measuring is equivalent.
 
 ## Update flow
 
