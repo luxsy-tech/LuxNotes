@@ -132,10 +132,89 @@ fn main() {
         }
         Some("--help") | Some("-h") | Some("help") => print_help(),
         Some(file) if !file.starts_with('-') => {
+            log_launch(&args);
             run_gui(Some(PathBuf::from(file)));
         }
         _ => run_gui(None),
     }
+}
+
+/// Appends one line to `%LOCALAPPDATA%\LuxNotes\launch.log`.
+///
+/// Only written when a file was passed on the command line. It is what tells
+/// "the shell never started the program" apart from "it started but showed
+/// nothing" — the two look identical from the outside, and that difference is
+/// exactly what decides whether a failed open is a registry problem or a GUI
+/// problem.
+fn log_launch(args: &[String]) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(base).join("LuxNotes");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("launch.log");
+    // Start over rather than grow without bound.
+    if std::fs::metadata(&path).map(|m| m.len() > 64 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cwd = std::env::current_dir().ok();
+    let line = format!("t={stamp} argv={args:?} cwd={cwd:?}\n");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Shows a modal error box.
+///
+/// The GUI runs with `windows_subsystem = "windows"`, so `eprintln!` goes to a
+/// console that does not exist — a failed start used to be completely silent,
+/// which looks exactly like "clicking does nothing".
+#[cfg(windows)]
+fn show_fatal(title: &str, text: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let body = wide(OsStr::new(text));
+    let caption = wide(OsStr::new(title));
+    const MB_ICONERROR: u32 = 0x10;
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            caption.as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_fatal(_title: &str, text: &str) {
+    eprintln!("{text}");
 }
 
 fn run_gui(open: Option<PathBuf>) {
@@ -153,6 +232,7 @@ fn run_gui(open: Option<PathBuf>) {
     // `wgpu` works without OpenGL (Direct3D 12 + WARP on Windows, Vulkan on
     // Linux, Metal on macOS), so it is tried first; `glow` is the fallback on
     // machines where OpenGL is available but wgpu is not.
+    let mut errors: Vec<String> = Vec::new();
     for renderer in [eframe::Renderer::Wgpu, eframe::Renderer::Glow] {
         let open = open.clone();
         match eframe::run_native(
@@ -161,13 +241,26 @@ fn run_gui(open: Option<PathBuf>) {
             Box::new(move |cc| Ok(Box::new(app::LuxNotesApp::new(cc, open)))),
         ) {
             Ok(()) => return,
-            Err(e) => eprintln!("Renderer {renderer:?} nicht verfügbar: {e}"),
+            Err(e) => {
+                let msg = format!("Renderer {renderer:?}: {e}");
+                eprintln!("{msg}");
+                errors.push(msg);
+            }
         }
     }
 
-    eprintln!("GUI konnte nicht gestartet werden (kein wgpu/OpenGL verfügbar).");
-    eprintln!("Die Exportfunktionen sind auch ohne GUI nutzbar:");
-    eprintln!("  luxnotes export <file.md> --all -o <ziel>");
+    let detail = if errors.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", errors.join("\n"))
+    };
+    let text = format!(
+        "LuxNotes could not be started (no wgpu/OpenGL available).{detail}\n\n\
+         The export functions still work without the GUI:\n\
+         luxnotes export <file.md> --all -o <target>"
+    );
+    eprintln!("GUI konnte nicht gestartet werden (kein wgpu/OpenGL verfügbar).{detail}");
+    show_fatal("LuxNotes", &text);
     std::process::exit(1);
 }
 

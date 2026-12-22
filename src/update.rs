@@ -151,18 +151,32 @@ pub fn install(release: &Release) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or_else(|| "cannot determine the executable directory".to_string())?;
 
-    // Can we overwrite the executable in place? If not, the swap has to run
-    // with administrator rights.
-    let needs_elevation = !dir_is_writable(&dir);
-    let stage = if needs_elevation {
+    // Decide where to stage: next to the executable when that directory
+    // accepts a write, otherwise the user's temp folder with an elevated
+    // swap. The probe is only the first opinion — if the real write still
+    // fails (a locked or read-only leftover from an earlier attempt, an
+    // ACL the probe did not trip over), fall back to the elevated path
+    // instead of reporting "access denied" for the whole update.
+    let mut needs_elevation = !dir_is_writable(&dir);
+    let mut stage = if needs_elevation {
         std::env::temp_dir()
     } else {
         dir.clone()
     };
-
-    let tmp = stage.join("luxnotes.update.exe");
+    let mut tmp = stage.join("luxnotes.update.exe");
     let bytes = get_bytes(asset_url)?;
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if let Err(first) = std::fs::write(&tmp, &bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        needs_elevation = true;
+        stage = std::env::temp_dir();
+        tmp = stage.join("luxnotes.update.exe");
+        if let Err(second) = std::fs::write(&tmp, &bytes) {
+            return Err(format!(
+                "cannot write the update next to the program ({first}) \
+                 nor to the temp folder ({second})"
+            ));
+        }
+    }
 
     // Replace the running executable by parking the new one and letting a
     // detached script do the swap once we have exited.
