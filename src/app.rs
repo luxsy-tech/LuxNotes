@@ -70,6 +70,10 @@ pub struct LuxNotesApp {
     settings_first_frame: bool,
     update_state: UpdateState,
     update_rx: Option<Receiver<Result<Option<Release>, String>>>,
+    /// Set when an update has been staged. The window closes once this
+    /// passes so the swap script can replace the executable — a running
+    /// program cannot be overwritten on Windows.
+    close_at: Option<std::time::Instant>,
 }
 
 impl LuxNotesApp {
@@ -99,6 +103,7 @@ impl LuxNotesApp {
             settings_first_frame: true,
             update_state: UpdateState::Idle,
             update_rx: None,
+            close_at: None,
         };
 
         if let Some(p) = open {
@@ -334,10 +339,13 @@ impl LuxNotesApp {
             Ok(Some(_)) if installing => {
                 self.notify(i18n::t(K::UpdateDone).to_string());
                 self.update_state = UpdateState::Idle;
-                // The updater script takes over; close so it can move the exe.
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                });
+                // A program cannot overwrite itself while it runs, so the
+                // swap script can only work once this process is gone. Give
+                // the toast a moment to be read, then close — the actual
+                // closing happens in `update()`, because only there is the
+                // viewport available.
+                self.close_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
             }
             Ok(Some(release)) => {
                 self.notify(i18n::tf(
@@ -995,22 +1003,20 @@ impl LuxNotesApp {
     // -- dialogs ------------------------------------------------------------
 
     fn help_ui(&mut self, ctx: &egui::Context, theme: &Theme, first_frame: bool) {
-        // Dimmed backdrop. It is visual only: dismissal reads the pointer
-        // directly further down, because egui resolves Area hit-testing per
-        // layer and a full-screen surface under a floating card is not
-        // reliably clickable that way.
+        // Dim the screen. Deliberately a plain painter and not an `Area`: a
+        // full-screen Area occupies the same layer as the dialog card and
+        // takes the pointer with it, which made every button inside the
+        // dialog unclickable while Escape still worked.
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("luxnotes.help.backdrop"))
-            .fixed_pos(screen.min)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.allocate_exact_size(screen.size(), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    screen,
-                    egui::CornerRadius::same(0),
-                    egui::Color32::from_black_alpha(120),
-                );
-            });
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("luxnotes.help.backdrop"),
+        ))
+        .rect_filled(
+            screen,
+            egui::CornerRadius::same(0),
+            egui::Color32::from_black_alpha(120),
+        );
 
         let mut close = false;
         // The card's real on-screen rect. Captured from the Frame inside the
@@ -1096,18 +1102,18 @@ impl LuxNotesApp {
 
     /// The settings dialog, laid out as an `.empty-card` with sections.
     fn settings_ui(&mut self, ctx: &egui::Context, theme: &Theme, first_frame: bool) {
+        // Same as the help dialog: a plain painter, not a full-screen `Area`,
+        // so the dialog card keeps the pointer and its buttons stay clickable.
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("luxnotes.settings.backdrop"))
-            .fixed_pos(screen.min)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.allocate_exact_size(screen.size(), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    screen,
-                    egui::CornerRadius::same(0),
-                    egui::Color32::from_black_alpha(120),
-                );
-            });
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("luxnotes.settings.backdrop"),
+        ))
+        .rect_filled(
+            screen,
+            egui::CornerRadius::same(0),
+            egui::Color32::from_black_alpha(120),
+        );
 
         let mut close = false;
         let mut changed = false;
@@ -1585,6 +1591,13 @@ impl eframe::App for LuxNotesApp {
         if let Some(url) = self.open_url.take() {
             open_url(&url);
             self.notify(i18n::tf(K::MsgLinkOpened, &[("url", &url)]));
+        }
+
+        // Time is up: hand the window back so the updater script can replace
+        // the executable and start the new version.
+        if self.close_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.close_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if self.toast.is_some() || self.update_rx.is_some() {

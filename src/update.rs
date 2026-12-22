@@ -192,16 +192,37 @@ pub fn install(release: &Release) -> Result<(), String> {
     } else {
         format!("start \"\" \"{target_str}\"")
     };
+    // The script waits for the running program to exit before it can move the
+    // new executable into place.
+    //
+    // Two things matter for the shape of this file:
+    //
+    // * No `goto` out of a parenthesised block. cmd re-reads the batch file
+    //   whenever it jumps, and a jump that confuses the parser leaves an
+    //   interactive prompt behind instead of ending.
+    // * `del "%~f0"` is the very last line, on both paths. Anything after it
+    //   would have to be read from a file that no longer exists, which is
+    //   exactly "the batch file cannot be found".
+    //
+    // `ping` rather than `timeout`: timeout needs an interactive console and
+    // fails in a detached window, spinning the loop at full speed.
     let body = format!(
         "@echo off\r\n\
          setlocal\r\n\
+         set /a n=0\r\n\
          :retry\r\n\
          move /y \"{tmp_str}\" \"{target_str}\" >nul 2>nul\r\n\
-         if exist \"{tmp_str}\" (\r\n\
-           timeout /t 1 /nobreak >nul\r\n\
-           goto retry\r\n\
-         )\r\n\
+         if not exist \"{tmp_str}\" goto done\r\n\
+         set /a n+=1\r\n\
+         if %n% geq 120 goto failed\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         goto retry\r\n\
+         :done\r\n\
          {restart}\r\n\
+         goto cleanup\r\n\
+         :failed\r\n\
+         goto cleanup\r\n\
+         :cleanup\r\n\
          del \"%~f0\"\r\n"
     );
     std::fs::write(&script, body).map_err(|e| format!("cannot write updater: {e}"))?;
@@ -234,12 +255,23 @@ fn dir_is_writable(dir: &std::path::Path) -> bool {
 /// restarted app) inherit our handles and a caller that redirects stdout,
 /// e.g. `luxnotes update --install > log.txt`, would block until they exit.
 fn spawn_detached(script: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", "/MIN", script.to_string_lossy().as_ref()])
+    // Run the script directly instead of going through `start`. `start` opens
+    // its own console, and when it cannot resolve what it was handed it drops
+    // to an interactive prompt — "the batch file cannot be found" followed by
+    // a blinking cursor in Program Files. `cmd /C call …` always returns, and
+    // CREATE_NO_WINDOW keeps the update from flashing a console at all.
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "call", script.to_string_lossy().as_ref()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("cannot start the updater: {e}"))
 }
@@ -272,9 +304,11 @@ fn spawn_elevated(script: &std::path::Path) -> Result<(), String> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    // `cmd /C start "" /MIN "<script>"` keeps the console out of the way
-    // while still running the script with the elevated token.
-    let params = format!("/C start \"\" /MIN \"{}\"", script.display());
+    // `cmd /C call "<script>"` — no `start`, so there is no second console
+    // that could end up sitting at an interactive prompt. Minimized: the
+    // elevated swap should be out of the way, and it closes itself as soon
+    // as cmd returns.
+    let params = format!("/C call \"{}\"", script.display());
     let operation = wide(OsStr::new("runas"));
     let program = wide(OsStr::new("cmd.exe"));
     let parameters = wide(OsStr::new(&params));
@@ -286,7 +320,7 @@ fn spawn_elevated(script: &std::path::Path) -> Result<(), String> {
             program.as_ptr(),
             parameters.as_ptr(),
             std::ptr::null(),
-            1, // SW_SHOWNORMAL
+            6, // SW_MINIMIZE
         )
     };
     if rc <= 32 {

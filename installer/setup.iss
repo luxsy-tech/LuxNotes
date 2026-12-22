@@ -1,4 +1,4 @@
-﻿; ---------------------------------------------------------------------------
+; ---------------------------------------------------------------------------
 ; LuxNotes installer
 ;
 ; Build (needs Inno Setup 6, https://jrsoftware.org/isinfo.php):
@@ -9,7 +9,7 @@
 ; ---------------------------------------------------------------------------
 
 #define AppName     "LuxNotes"
-#define AppVersion  "1.4.1"
+#define AppVersion  "1.4.2"
 #define AppPublisher "LuxNotes"
 #define AppExe      "luxnotes.exe"
 #define AppId       "A6FB7BB9-8FA2-4EB8-8654-A39350653D3A"
@@ -48,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [CustomMessages]
-german.TaskDesktop=Desktop-VerknÃ¼pfung erstellen
+german.TaskDesktop=Desktop-Verknüpfung erstellen
 german.GroupAssociate=Dateizuordnung
 german.GroupDocs=Dokumentation
 german.Launch=LuxNotes starten
@@ -58,7 +58,7 @@ english.GroupDocs=Documentation
 english.Launch=Launch LuxNotes
 spanish.TaskDesktop=Crear un acceso directo en el escritorio
 spanish.GroupAssociate=Asociaciones de archivos
-spanish.GroupDocs=DocumentaciÃ³n
+spanish.GroupDocs=Documentación
 spanish.Launch=Iniciar LuxNotes
 
 [Tasks]
@@ -100,7 +100,7 @@ const
 // Windows keeps per-extension state under FileExts that outranks every
 // registry mapping: the user's default choice (UserChoice) plus the
 // "Open with" history. A stale entry there makes double-click ignore the
-// mapping above entirely — the shell either asks "choose an app" or does
+// mapping above entirely � the shell either asks "choose an app" or does
 // nothing at all. Drop the whole entry so the mapping written above is what
 // the shell actually resolves; Windows rebuilds the key on first use.
 // The key is ACL-protected on some systems; if the reset fails the mapping

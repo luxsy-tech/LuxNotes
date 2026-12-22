@@ -217,7 +217,29 @@ fn show_fatal(_title: &str, text: &str) {
     eprintln!("{text}");
 }
 
+/// Removes a leftover swap script from an earlier update.
+///
+/// The script deletes itself as its very last line, but that can fail — the
+/// file may still be locked by the console that ran it, or the machine may
+/// have been switched off in between. A stale one is harmless, but cleaning
+/// it here keeps the program directory tidy and stops a later run from
+/// picking up an outdated script.
+fn cleanup_updater_leftovers() {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    // The elevated path stages the script in the user's temp folder.
+    dirs.push(std::env::temp_dir());
+    for dir in dirs {
+        let _ = std::fs::remove_file(dir.join("luxnotes-update.cmd"));
+    }
+}
+
 fn run_gui(open: Option<PathBuf>) {
+    cleanup_updater_leftovers();
     let make_options = |renderer: eframe::Renderer| eframe::NativeOptions {
         renderer,
         viewport: egui::ViewportBuilder::default()
