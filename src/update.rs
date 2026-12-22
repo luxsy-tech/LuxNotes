@@ -455,4 +455,42 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&own);
     }
+
+    /// And it has to say no for one that refuses writes. An explicit deny
+    /// ACE applies even to an elevated token, so this reproduces what
+    /// `Program Files` looks like to a process without administrator rights
+    /// no matter how the test runner was started — that difference is what
+    /// switches the updater over to the UAC path.
+    #[cfg(windows)]
+    #[test]
+    fn writability_probe_detects_a_protected_directory() {
+        let dir = std::env::temp_dir().join("luxnotes-protected-probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let dir_s = dir.to_string_lossy().to_string();
+
+        let deny = std::process::Command::new("icacls")
+            .args([&dir_s, "/deny", "*S-1-1-0:(OI)(CI)W"])
+            .output()
+            .expect("run icacls");
+        assert!(
+            deny.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&deny.stderr)
+        );
+
+        // Result first, cleanup second: a failing assertion must not leave a
+        // deny ACE behind in the temp directory.
+        let writable = dir_is_writable(&dir);
+
+        let _ = std::process::Command::new("icacls")
+            .args([&dir_s, "/remove:d", "*S-1-1-0"])
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !writable,
+            "a directory that denies writes must probe as not writable"
+        );
+    }
 }
