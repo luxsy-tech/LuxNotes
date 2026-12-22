@@ -264,6 +264,9 @@ pub struct Ctx<'a> {
     pub open_url: &'a mut Option<String>,
     /// Slug of the heading to scroll to (from the table of contents).
     pub scroll_to: &'a mut Option<String>,
+    /// Set to the source offset of a task list item when its checkbox is
+    /// clicked; the app then writes the new state back into the file.
+    pub toggle: &'a mut Option<usize>,
     /// Multiplier for every font size (reading settings).
     pub text_scale: f32,
     /// Line height as a multiple of the font size (reading settings).
@@ -614,7 +617,20 @@ fn show_item(ui: &mut Ui, c: &mut Ctx, item: &ListItem, marker: &str, indent: f3
         }
 
         if let Some(checked) = item.checked {
-            let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::splat(15.0),
+                if item.start > 0 {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            if resp.clicked() {
+                *c.toggle = Some(item.start);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             ui.add_space(4.0);
             let painter = ui.painter();
             painter.rect_stroke(

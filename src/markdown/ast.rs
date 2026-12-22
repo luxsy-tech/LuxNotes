@@ -39,11 +39,14 @@ pub enum Block {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ListItem {
     /// `Some(true/false)` when the item is a GitHub-style task list entry.
     pub checked: Option<bool>,
     pub blocks: Vec<Block>,
+    /// Byte offset where this item starts in the source. Used to write a
+    /// toggled checkbox back into the file.
+    pub start: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

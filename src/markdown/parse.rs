@@ -14,10 +14,40 @@ pub fn parse(src: &str) -> Document {
     opts.insert(Options::ENABLE_TASKLISTS);
     opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
 
-    let events: Vec<Event<'_>> = Parser::new_ext(src, opts).collect();
+    // `into_offset_iter` also yields the byte range of every event, which is
+    // what lets a toggled task list checkbox be written back into the file.
+    let events: Vec<(Event<'_>, std::ops::Range<usize>)> =
+        Parser::new_ext(src, opts).into_offset_iter().collect();
     let mut c = Cursor { ev: events, i: 0 };
     let blocks = parse_blocks(&mut c, &|_| false);
     Document { blocks }
+}
+
+/// Returns `src` with the task list marker of the item starting at `start`
+/// flipped (`[ ]` <-> `[x]`).
+///
+/// `start` is the byte offset the parser reported for that list item. The
+/// marker sits right after the bullet, so only a short window is searched —
+/// that keeps a nested or following item from stealing the toggle. Returns
+/// `None` when there is no marker to flip (a plain list item).
+pub fn flip_task_marker(src: &str, start: usize) -> Option<String> {
+    let tail = src.get(start..)?;
+    let open = tail.find("[ ]");
+    let done = tail.find("[x]");
+    let at = match (open, done) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    // Far enough out and it belongs to a different item, not this one.
+    if at > 200 {
+        return None;
+    }
+    let replacement = if open == Some(at) { "[x]" } else { "[ ]" };
+    let mut out = src.to_string();
+    out.replace_range(start + at..start + at + 3, replacement);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -25,20 +55,28 @@ pub fn parse(src: &str) -> Document {
 // ---------------------------------------------------------------------------
 
 struct Cursor<'a> {
-    ev: Vec<Event<'a>>,
+    ev: Vec<(Event<'a>, std::ops::Range<usize>)>,
     i: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn peek(&self) -> Option<&Event<'a>> {
-        self.ev.get(self.i)
+        self.ev.get(self.i).map(|(e, _)| e)
     }
     fn next(&mut self) -> Option<Event<'a>> {
-        let e = self.ev.get(self.i).cloned();
+        let e = self.ev.get(self.i).map(|(e, _)| e.clone());
         if e.is_some() {
             self.i += 1;
         }
         e
+    }
+    /// Byte range of the event that comes next — used to locate a task list
+    /// item in the source so a toggled checkbox can be written back.
+    fn range(&self) -> std::ops::Range<usize> {
+        self.ev
+            .get(self.i)
+            .map(|(_, r)| r.clone())
+            .unwrap_or(0..0)
     }
     #[allow(dead_code)]
     fn done(&self) -> bool {
@@ -132,6 +170,7 @@ fn parse_blocks<'a>(c: &mut Cursor<'a>, stop: &dyn Fn(&Event<'a>) -> bool) -> Ve
                                 break;
                             }
                             Event::Start(Tag::Item) => {
+                                let start = c.range().start;
                                 c.next();
                                 let mut checked = None;
                                 if let Some(Event::TaskListMarker(b)) = c.peek() {
@@ -141,7 +180,11 @@ fn parse_blocks<'a>(c: &mut Cursor<'a>, stop: &dyn Fn(&Event<'a>) -> bool) -> Ve
                                 let blocks =
                                     parse_blocks(c, &|e| matches!(e, Event::End(TagEnd::Item)));
                                 consume_end(c);
-                                items.push(ListItem { checked, blocks });
+                                items.push(ListItem {
+                                    checked,
+                                    blocks,
+                                    start,
+                                });
                             }
                             _ => {
                                 c.next();
@@ -485,4 +528,87 @@ fn trim_inlines(mut v: Vec<Inline>) -> Vec<Inline> {
         v.pop();
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(source offset, checked state)` of every list item in `src`.
+    fn items(src: &str) -> Vec<(usize, Option<bool>)> {
+        parse(src)
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .map(|i| (i.start, i.checked))
+            .collect()
+    }
+
+    #[test]
+    fn flips_unchecked_to_checked() {
+        let src = "- [ ] offen\n";
+        let out = flip_task_marker(src, 0).expect("marker");
+        assert_eq!(out, "- [x] offen\n");
+        assert_eq!(items(&out)[0].1, Some(true));
+    }
+
+    #[test]
+    fn flips_checked_to_unchecked() {
+        let src = "- [x] erledigt\n";
+        let out = flip_task_marker(src, 0).expect("marker");
+        assert_eq!(out, "- [ ] erledigt\n");
+        assert_eq!(items(&out)[0].1, Some(false));
+    }
+
+    #[test]
+    fn toggles_each_item_independently() {
+        let src = "- [ ] eins\n- [x] zwei\n- [ ] drei\n";
+        let before = items(src);
+        assert_eq!(before.len(), 3);
+
+        for (i, (start, _)) in before.iter().enumerate() {
+            let out = flip_task_marker(src, *start).expect("marker");
+            let after = items(&out);
+            for (j, (_, state)) in after.iter().enumerate() {
+                let expected = if i == j {
+                    Some(!before[i].1.expect("task item"))
+                } else {
+                    before[j].1
+                };
+                assert_eq!(*state, expected, "item {j} after toggling {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_list_item_has_no_marker() {
+        let src = "- normaler Eintrag\n";
+        let (start, checked) = items(src)[0];
+        assert_eq!(checked, None);
+        assert!(flip_task_marker(src, start).is_none());
+    }
+
+    #[test]
+    fn works_after_non_ascii_text() {
+        // Byte offsets, not char offsets: the heading must not shift the marker.
+        let src = "# Überschrift äöüß\n\n- [ ] aufgabe\n";
+        let (start, _) = items(src)[0];
+        let out = flip_task_marker(src, start).expect("marker");
+        assert!(out.contains("- [x] aufgabe"));
+        assert_eq!(items(&out)[0].1, Some(true));
+        // Source is unchanged apart from the marker.
+        assert_eq!(out.replace("[x]", "[ ]"), src);
+    }
+
+    #[test]
+    fn toggling_twice_restores_the_source() {
+        let src = "- [ ] a\n- [x] b\n";
+        let once = flip_task_marker(src, items(src)[0].0).expect("marker");
+        let twice = flip_task_marker(&once, items(&once)[0].0).expect("marker");
+        assert_eq!(twice, src);
+    }
 }

@@ -9,7 +9,7 @@
 ; ---------------------------------------------------------------------------
 
 #define AppName     "LuxNotes"
-#define AppVersion  "1.3.2"
+#define AppVersion  "1.4.0"
 #define AppPublisher "LuxNotes"
 #define AppExe      "luxnotes.exe"
 #define AppId       "A6FB7BB9-8FA2-4EB8-8654-A39350653D3A"
@@ -91,3 +91,33 @@ Root: HKA; Subkey: "Software\Classes\.mdown"; ValueType: string; ValueData: "Lux
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  ExtPrefix = 'Software\Classes\';
+  UcPrefix  = 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\';
+
+// Windows keeps per-extension state under FileExts that outranks every
+// registry mapping: the user's default choice (UserChoice) plus the
+// "Open with" history. A stale entry there makes double-click ignore the
+// mapping above entirely — the shell either asks "choose an app" or does
+// nothing at all. Drop the whole entry so the mapping written above is what
+// the shell actually resolves; Windows rebuilds the key on first use.
+// The key is ACL-protected on some systems; if the reset fails the mapping
+// still shows up in "Open with" and in "Choose default apps".
+procedure ResetUserDefault(const Ext: String);
+begin
+  RegWriteStringValue(HKCU, ExtPrefix + Ext, '', 'LuxNotes.Markdown');
+  RegDeleteKeyIncludingSubkeys(HKCU, UcPrefix + Ext);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then begin
+    if WizardIsTaskSelected('associate') then begin
+      ResetUserDefault('.md');
+      ResetUserDefault('.markdown');
+      ResetUserDefault('.mdown');
+    end;
+  end;
+end;

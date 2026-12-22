@@ -133,7 +133,12 @@ pub fn check(current: &str) -> Result<Option<Release>, String> {
 
 /// Downloads the release executable and prepares the swap.
 ///
-/// Returns the path of the restart script that has been spawned.
+/// The swap has to overwrite the running executable, which needs write access
+/// to its own directory. An installation under `Program Files` does not have
+/// that without administrator rights, so in that case the files are staged in
+/// the user's temp folder and the swap script is started elevated — Windows
+/// then shows the UAC consent prompt. Portable installs (a folder the user
+/// owns) keep the old, silent path.
 pub fn install(release: &Release) -> Result<(), String> {
     let asset_url = release
         .asset_url
@@ -146,16 +151,33 @@ pub fn install(release: &Release) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or_else(|| "cannot determine the executable directory".to_string())?;
 
-    let tmp = dir.join("luxnotes.update.exe");
+    // Can we overwrite the executable in place? If not, the swap has to run
+    // with administrator rights.
+    let needs_elevation = !dir_is_writable(&dir);
+    let stage = if needs_elevation {
+        std::env::temp_dir()
+    } else {
+        dir.clone()
+    };
+
+    let tmp = stage.join("luxnotes.update.exe");
     let bytes = get_bytes(asset_url)?;
     std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
 
-    // Replace the running executable by parking the new one beside it and
-    // letting a detached script do the swap once we have exited.
-    let script = dir.join("luxnotes-update.cmd");
-    let target = current.clone();
+    // Replace the running executable by parking the new one and letting a
+    // detached script do the swap once we have exited.
+    let script = stage.join("luxnotes-update.cmd");
+    let target_str = current.display().to_string();
     let tmp_str = tmp.display().to_string();
-    let target_str = target.display().to_string();
+    // The elevated script must not hand the app back with `start`: child
+    // processes inherit the admin token and the app would then run elevated
+    // forever. `explorer.exe` launches it through the logged-on user's
+    // session instead, so it comes back without administrator rights.
+    let restart = if needs_elevation {
+        format!("explorer.exe \"{target_str}\"")
+    } else {
+        format!("start \"\" \"{target_str}\"")
+    };
     let body = format!(
         "@echo off\r\n\
          setlocal\r\n\
@@ -165,23 +187,110 @@ pub fn install(release: &Release) -> Result<(), String> {
            timeout /t 1 /nobreak >nul\r\n\
            goto retry\r\n\
          )\r\n\
-         start \"\" \"{target_str}\"\r\n\
+         {restart}\r\n\
          del \"%~f0\"\r\n"
     );
     std::fs::write(&script, body).map_err(|e| format!("cannot write updater: {e}"))?;
 
+    if needs_elevation {
+        spawn_elevated(&script)
+    } else {
+        spawn_detached(&script)
+    }
+}
+
+/// `true` when a file can be created in `dir`.
+///
+/// Probing is more reliable than inspecting the path: it also covers installs
+/// into directories that are writable for other reasons, and it fails for
+/// exactly the case that matters — `Program Files` without admin rights.
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".luxnotes-write-probe");
+    if std::fs::write(&probe, b"").is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
+/// Starts the swap script detached, without a visible window in the
+/// foreground.
+///
+/// Detaching completely matters: otherwise the updater script (and the
+/// restarted app) inherit our handles and a caller that redirects stdout,
+/// e.g. `luxnotes update --install > log.txt`, would block until they exit.
+fn spawn_detached(script: &std::path::Path) -> Result<(), String> {
     std::process::Command::new("cmd")
         .args(["/C", "start", "", "/MIN", script.to_string_lossy().as_ref()])
-        // Detach completely: otherwise the updater script (and the restarted
-        // app) inherit our handles and a caller that redirects stdout, e.g.
-        // `luxnotes update --install > log.txt`, would block until they exit.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot start the updater: {e}"))?;
+        .map(|_| ())
+        .map_err(|e| format!("cannot start the updater: {e}"))
+}
 
+/// Starts the swap script with administrator rights.
+///
+/// `ShellExecuteW` with the `runas` verb is the only way to trigger the UAC
+/// consent prompt; a plain `Command::spawn` cannot elevate. The return value
+/// of `ShellExecuteW` is the error code when it is 32 or less — 1223 means
+/// the user declined the prompt, which is reported as such instead of as a
+/// generic failure.
+#[cfg(windows)]
+fn spawn_elevated(script: &std::path::Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    // `cmd /C start "" /MIN "<script>"` keeps the console out of the way
+    // while still running the script with the elevated token.
+    let params = format!("/C start \"\" /MIN \"{}\"", script.display());
+    let operation = wide(OsStr::new("runas"));
+    let program = wide(OsStr::new("cmd.exe"));
+    let parameters = wide(OsStr::new(&params));
+
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            program.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc <= 32 {
+        return Err(match rc as i32 {
+            1223 => "the update needs administrator rights and the request was declined"
+                .to_string(),
+            2 | 3 => "cannot find cmd.exe to run the elevated updater".to_string(),
+            code => format!("cannot start the elevated updater (Windows error {code})"),
+        });
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_elevated(_script: &std::path::Path) -> Result<(), String> {
+    Err("installing into a protected directory needs administrator rights, \
+         which this platform cannot request"
+        .to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -332,5 +441,18 @@ mod tests {
         assert!(!is_newer("0.9.0", "1.0.0"));
         assert!(is_newer("1.0.1", "1.0.0"));
         assert!(!is_newer("1.0", "1.0.1"));
+    }
+
+    /// The probe has to say yes for a directory the user owns — that is what
+    /// keeps portable installs silent instead of popping a UAC prompt.
+    #[test]
+    fn writability_probe_accepts_a_user_directory() {
+        let own = std::env::temp_dir().join("luxnotes-write-probe-test");
+        std::fs::create_dir_all(&own).expect("temp dir");
+        assert!(
+            dir_is_writable(&own),
+            "a directory the user owns must probe as writable"
+        );
+        let _ = std::fs::remove_dir_all(&own);
     }
 }

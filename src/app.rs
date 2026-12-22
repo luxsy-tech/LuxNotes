@@ -63,6 +63,11 @@ pub struct LuxNotesApp {
     toast: Option<Toast>,
     show_help: bool,
     show_settings: bool,
+    /// True until the first frame after a dialog was opened. The click that
+    /// opens it lands outside the card, so outside-click dismissal has to
+    /// ignore that one frame.
+    help_first_frame: bool,
+    settings_first_frame: bool,
     update_state: UpdateState,
     update_rx: Option<Receiver<Result<Option<Release>, String>>>,
 }
@@ -90,6 +95,8 @@ impl LuxNotesApp {
             toast: None,
             show_help: false,
             show_settings: false,
+            help_first_frame: true,
+            settings_first_frame: true,
             update_state: UpdateState::Idle,
             update_rx: None,
         };
@@ -144,6 +151,43 @@ impl LuxNotesApp {
             msg,
             until: std::time::Instant::now() + std::time::Duration::from_secs(5),
         });
+    }
+
+    /// Flips a task list checkbox and writes the result back into the file.
+    ///
+    /// `start` is the source offset of the list item (see
+    /// [`crate::markdown::ast::ListItem::start`]).
+    fn toggle_task(&mut self, start: usize) {
+        let Some(new_src) = markdown::flip_task_marker(&self.source, start) else {
+            return;
+        };
+        if new_src == self.source {
+            return;
+        }
+
+        let path = match &self.path {
+            Some(p) => p.clone(),
+            None => {
+                self.notify(i18n::t(K::MsgNoFile).to_string());
+                return;
+            }
+        };
+        if let Err(e) = std::fs::write(&path, &new_src) {
+            self.notify(i18n::tf(K::MsgOpenFailed, &[("err", &e.to_string())]));
+            return;
+        }
+
+        self.doc = markdown::parse(&new_src);
+        self.plain = export::to_text(&self.doc);
+        self.words = self.doc.word_count();
+        self.chars = self.doc.char_count();
+        self.headings = self.doc.headings();
+        self.source = new_src;
+        // Deliberately *not* resetting `self.images`: only a checkbox marker
+        // changed, the images are identical, and dropping the cache would
+        // re-read and re-decode every picture in the document — which on a
+        // software renderer costs seconds per click.
+        self.scroll_to = None;
     }
 
     fn persist(&mut self) {
@@ -777,20 +821,30 @@ impl LuxNotesApp {
 
         match self.view {
             View::Rendered => {
-                let mut ctx2 = Ctx {
-                    theme,
-                    base_dir: self
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf())),
-                    images: &mut self.images,
-                    open_url: &mut self.open_url,
-                    scroll_to: &mut self.scroll_to,
-                    text_scale: self.settings.text_scale,
-                    line_spacing: self.settings.line_spacing,
-                    show_images: self.settings.show_images,
-                };
-                render::show_document(ui, &mut ctx2, &self.doc);
+                let mut toggle: Option<usize> = None;
+                {
+                    let mut ctx2 = Ctx {
+                        theme,
+                        base_dir: self
+                            .path
+                            .as_ref()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf())),
+                        images: &mut self.images,
+                        open_url: &mut self.open_url,
+                        scroll_to: &mut self.scroll_to,
+                        toggle: &mut toggle,
+                        text_scale: self.settings.text_scale,
+                        line_spacing: self.settings.line_spacing,
+                        show_images: self.settings.show_images,
+                    };
+                    render::show_document(ui, &mut ctx2, &self.doc);
+                }
+                if let Some(start) = toggle {
+                    self.toggle_task(start);
+                    // The state changed mid-frame; ask for the next one right
+                    // away instead of waiting for the following input event.
+                    ui.ctx().request_repaint();
+                }
             }
             View::Plain => show_plain(ui, theme, &self.plain, self.settings.text_scale),
             View::Source => show_plain(ui, theme, &self.source, self.settings.text_scale),
@@ -940,7 +994,11 @@ impl LuxNotesApp {
 
     // -- dialogs ------------------------------------------------------------
 
-    fn help_ui(&mut self, ctx: &egui::Context, theme: &Theme) {
+    fn help_ui(&mut self, ctx: &egui::Context, theme: &Theme, first_frame: bool) {
+        // Dimmed backdrop. It is visual only: dismissal reads the pointer
+        // directly further down, because egui resolves Area hit-testing per
+        // layer and a full-screen surface under a floating card is not
+        // reliably clickable that way.
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("luxnotes.help.backdrop"))
             .fixed_pos(screen.min)
@@ -955,11 +1013,15 @@ impl LuxNotesApp {
             });
 
         let mut close = false;
+        // The card's real on-screen rect. Captured from the Frame inside the
+        // closure — the Area's own response rect covers its full available
+        // space, which would make every click look like it is inside.
+        let mut card_rect = egui::Rect::NOTHING;
         egui::Area::new(egui::Id::new("luxnotes.help"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::NONE
+                card_rect = egui::Frame::NONE
                     .fill(theme.panel)
                     .corner_radius(16)
                     .stroke(egui::Stroke::new(1.0f32, theme.border))
@@ -1014,16 +1076,26 @@ impl LuxNotesApp {
                                 close = true;
                             }
                         });
-                    });
+                    })
+                    .response
+                    .rect;
             });
 
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Dismiss on a click outside the card. The frame the dialog opens is
+        // skipped — that click is the one that opened it and lands outside.
+        let clicked_outside = !first_frame
+            && ctx.input(|i| i.pointer.any_click())
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| !card_rect.contains(p));
+
+        if close || clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_help = false;
         }
     }
 
     /// The settings dialog, laid out as an `.empty-card` with sections.
-    fn settings_ui(&mut self, ctx: &egui::Context, theme: &Theme) {
+    fn settings_ui(&mut self, ctx: &egui::Context, theme: &Theme, first_frame: bool) {
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("luxnotes.settings.backdrop"))
             .fixed_pos(screen.min)
@@ -1039,11 +1111,14 @@ impl LuxNotesApp {
 
         let mut close = false;
         let mut changed = false;
+        // Real on-screen rect of the card, captured from the Frame (see
+        // `help_ui` for why the Area's own response rect cannot be used).
+        let mut card_rect = egui::Rect::NOTHING;
         egui::Area::new(egui::Id::new("luxnotes.settings"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::NONE
+                card_rect = egui::Frame::NONE
                     .fill(theme.panel)
                     .corner_radius(16)
                     .stroke(egui::Stroke::new(1.0f32, theme.border))
@@ -1331,13 +1406,22 @@ impl LuxNotesApp {
                                 },
                             );
                         });
-                    });
+                    })
+                    .response
+                    .rect;
             });
 
         if changed {
             self.persist();
         }
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Same dismissal rule as the help dialog: a click outside the card
+        // closes it, except for the click that opened it.
+        let clicked_outside = !first_frame
+            && ctx.input(|i| i.pointer.any_click())
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| !card_rect.contains(p));
+        if close || clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if changed {
                 self.notify(i18n::t(K::SetSaved).to_string());
             }
@@ -1486,10 +1570,16 @@ impl eframe::App for LuxNotesApp {
         self.canvas(ctx, &theme);
         self.toast_ui(ctx, &theme);
         if self.show_help {
-            self.help_ui(ctx, &theme);
+            let first = std::mem::replace(&mut self.help_first_frame, false);
+            self.help_ui(ctx, &theme, first);
+        } else {
+            self.help_first_frame = true;
         }
         if self.show_settings {
-            self.settings_ui(ctx, &theme);
+            let first = std::mem::replace(&mut self.settings_first_frame, false);
+            self.settings_ui(ctx, &theme, first);
+        } else {
+            self.settings_first_frame = true;
         }
 
         if let Some(url) = self.open_url.take() {
