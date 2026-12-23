@@ -9,7 +9,7 @@
 ; ---------------------------------------------------------------------------
 
 #define AppName     "LuxNotes"
-#define AppVersion  "1.4.2"
+#define AppVersion  "1.4.3"
 #define AppPublisher "LuxNotes"
 #define AppExe      "luxnotes.exe"
 #define AppId       "A6FB7BB9-8FA2-4EB8-8654-A39350653D3A"

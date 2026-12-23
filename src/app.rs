@@ -74,6 +74,10 @@ pub struct LuxNotesApp {
     /// passes so the swap script can replace the executable — a running
     /// program cannot be overwritten on Windows.
     close_at: Option<std::time::Instant>,
+    /// Set when the process was started with a file. The first frame and the
+    /// focus request are then traced to `launch.log`, which is how a launch
+    /// that produces no window can be told apart from one that never ran.
+    trace: bool,
 }
 
 impl LuxNotesApp {
@@ -104,8 +108,10 @@ impl LuxNotesApp {
             update_state: UpdateState::Idle,
             update_rx: None,
             close_at: None,
+            trace: false,
         };
 
+        app.trace = open.is_some();
         if let Some(p) = open {
             app.open_path(&p);
         }
@@ -1546,6 +1552,17 @@ impl LuxNotesApp {
 
 impl eframe::App for LuxNotesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // First frame of a launch that was handed a file: record that a
+        // window exists after all, and pull it to the front. A launch from
+        // the Start menu search can leave it behind other windows, because
+        // the launcher is already gone by the time the window is created and
+        // nothing else takes the foreground on our behalf.
+        if self.trace {
+            self.trace = false;
+            crate::log_event("first frame - window is up");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
         self.tick();

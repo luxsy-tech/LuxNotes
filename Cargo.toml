@@ -1,6 +1,6 @@
 [package]
 name = "luxnotes"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2021"
 description = "Markdown reader with clean rendered + plain text view, image support, dark mode and PDF/HTML/TXT export"
 authors = ["LuxNotes"]

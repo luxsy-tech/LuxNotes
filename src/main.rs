@@ -141,12 +141,15 @@ fn main() {
 
 /// Appends one line to `%LOCALAPPDATA%\LuxNotes\launch.log`.
 ///
-/// Only written when a file was passed on the command line. It is what tells
-/// "the shell never started the program" apart from "it started but showed
-/// nothing" — the two look identical from the outside, and that difference is
-/// exactly what decides whether a failed open is a registry problem or a GUI
-/// problem.
-fn log_launch(args: &[String]) {
+/// Only records anything when a file was passed on the command line. It is
+/// what tells "the shell never started the program" apart from "it started
+/// but showed nothing" — the two look identical from the outside, and that
+/// difference is exactly what decides whether a failed open is a registry
+/// problem or a startup problem.
+pub(crate) fn log_event(msg: &str) {
+    if !TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
@@ -163,8 +166,7 @@ fn log_launch(args: &[String]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let cwd = std::env::current_dir().ok();
-    let line = format!("t={stamp} argv={args:?} cwd={cwd:?}\n");
+    let line = format!("t={stamp} {msg}\n");
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -173,6 +175,19 @@ fn log_launch(args: &[String]) {
     {
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Set when the process was started with a file, so the trace only exists
+/// for the launches we actually need to explain.
+static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn log_launch(args: &[String]) {
+    TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let cwd = std::env::current_dir().ok();
+    log_event(&format!(
+        "start pid={} argv={args:?} cwd={cwd:?}",
+        std::process::id()
+    ));
 }
 
 /// Shows a modal error box.
@@ -256,6 +271,7 @@ fn run_gui(open: Option<PathBuf>) {
     // machines where OpenGL is available but wgpu is not.
     let mut errors: Vec<String> = Vec::new();
     for renderer in [eframe::Renderer::Wgpu, eframe::Renderer::Glow] {
+        log_event(&format!("renderer={renderer:?} starting"));
         let open = open.clone();
         match eframe::run_native(
             "LuxNotes",
@@ -266,6 +282,7 @@ fn run_gui(open: Option<PathBuf>) {
             Err(e) => {
                 let msg = format!("Renderer {renderer:?}: {e}");
                 eprintln!("{msg}");
+                log_event(&format!("renderer={renderer:?} failed: {e}"));
                 errors.push(msg);
             }
         }
